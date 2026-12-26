@@ -1,0 +1,294 @@
+use super::*;
+use crate::{CaptureRequest, Quality};
+
+fn request(codec: Codec, keyframe: bool) -> CaptureRequest {
+    CaptureRequest {
+        stream_id: 0,
+        codec,
+        keyframe,
+        max_size: None,
+        quality: Quality {
+            bitrate_bps: 1_200_000,
+            fps: 60,
+            window: 4,
+            scale_percent: 100,
+            jpeg_quality: 80,
+        },
+    }
+}
+
+#[test]
+fn unavailable_or_disabled_codecs_are_not_offered() {
+    assert!(GstEncoder::new(&[Codec::Unspecified]).is_err());
+    let mut wanted = vec![Codec::Unspecified, Codec::Jpeg, Codec::Jpeg];
+    for (codec, enabled) in [
+        (Codec::H264, cfg!(feature = "h264")),
+        (Codec::H265, cfg!(feature = "h265")),
+        (Codec::Vp9, cfg!(feature = "vp9")),
+        (Codec::Av1, cfg!(feature = "av1")),
+    ] {
+        if !enabled {
+            wanted.push(codec);
+        }
+    }
+    assert_eq!(GstEncoder::new(&wanted).unwrap().encoders(), &[Codec::Jpeg]);
+    let viewer = GstViewer::new(&wanted, DecodePolicy::Software, |_| Ok(())).unwrap();
+    assert_eq!(viewer.decoders(), vec![i32::from(Codec::Jpeg)]);
+    assert!(viewer.active_decoder().is_none());
+}
+
+#[cfg(feature = "hwdecode")]
+#[test]
+fn strict_hardware_policy_never_offers_software() {
+    assert!(GstViewer::new(&[Codec::Jpeg], DecodePolicy::HardwareOnly, |_| Ok(())).is_err());
+    for codec in [Codec::H264, Codec::H265, Codec::Vp9, Codec::Av1] {
+        let strict = candidates(codec, DecodePolicy::HardwareOnly);
+        let prefer = candidates(codec, DecodePolicy::PreferHardware);
+        assert!(strict.iter().all(|d| d.hardware));
+        assert!(prefer.starts_with(&strict));
+        assert!(prefer[strict.len()..].iter().all(|d| !d.hardware));
+    }
+}
+
+// Require an actual codec installation; CI installs and explicitly runs these tests on Linux.
+#[test]
+#[ignore = "requires the GStreamer encoder, parser and decoder plugins for each enabled codec"]
+fn real_media_roundtrip() {
+    for codec in [
+        Codec::H264,
+        Codec::H265,
+        Codec::Vp9,
+        Codec::Av1,
+        Codec::Jpeg,
+    ] {
+        if !enabled(codec) {
+            continue;
+        }
+        eprintln!("testing {codec:?}");
+        let mut encoder = GstEncoder::new(&[codec]).unwrap();
+        let mut observed = vec![];
+        let mut viewer = GstViewer::new(&[codec], DecodePolicy::Software, |rgb| {
+            observed.push((rgb.dimensions(), rgb.get_pixel(30, 30)[0]));
+            Ok(())
+        })
+        .unwrap();
+        for (i, (w, key)) in [
+            (162, true),
+            (162, false),
+            (162, false),
+            (162, true),
+            (128, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let image = RgbImage::from_pixel(w, 96, image::Rgb([180, 64, 32]));
+            let f = encoder.encode(request(codec, key), &image).unwrap();
+            assert_eq!(f.size.width, w);
+            if key || i == 4 {
+                assert!(f.key);
+            }
+            if f.key && matches!(codec, Codec::H264 | Codec::H265) {
+                assert!(f.data.starts_with(&[0, 0, 0, 1]) || f.data.starts_with(&[0, 0, 1]));
+            }
+            if codec == Codec::Vp9 {
+                assert!(!f.data.starts_with(b"DKIF"));
+            }
+            let cfg = VideoConfig {
+                config_id: if i == 4 { 2 } else { 1 },
+                codec: codec.into(),
+                size: Some(f.size),
+                first_seq: if i == 4 { 5 } else { 1 },
+                ..Default::default()
+            };
+            let frame = VideoFrame {
+                config_id: cfg.config_id,
+                seq: i as u64 + 1,
+                pts_us: i as i64 * 16_667,
+                key: f.key,
+                data: f.data,
+                ..Default::default()
+            };
+            assert!(matches!(
+                viewer.present(&cfg, frame).unwrap(),
+                Presentation::Presented(_)
+            ));
+            assert!(!viewer.active_decoder().unwrap().hardware);
+        }
+        viewer.close();
+        assert!(viewer.active_decoder().is_none());
+        drop(viewer);
+        assert_eq!(observed.len(), 5);
+        assert_eq!(observed[0].0, (162, 96));
+        assert_eq!(observed[4].0, (128, 96));
+        assert!(
+            observed.iter().all(|(_, r)| r.abs_diff(180) < 25),
+            "{codec:?}: {observed:?}"
+        );
+    }
+}
+
+#[cfg(all(feature = "h264", feature = "hwdecode"))]
+#[test]
+#[ignore = "requires x264enc + H.264 software decoder"]
+fn real_media_failed_gpu_waits_for_keyframe_and_display_errors_are_final() {
+    let codec = Codec::H264;
+    let mut enc = GstEncoder::new(&[codec]).unwrap();
+    let image = RgbImage::from_pixel(320, 240, image::Rgb([16, 80, 160]));
+    let key = enc.encode(request(codec, true), &image).unwrap();
+    let delta = enc.encode(request(codec, false), &image).unwrap();
+    assert!(key.key && !delta.key);
+    let config = VideoConfig {
+        codec: codec.into(),
+        config_id: 1,
+        size: Some(key.size),
+        first_seq: 1,
+        ..Default::default()
+    };
+    let frame = |seq, key, data| VideoFrame {
+        config_id: 1,
+        seq,
+        key,
+        data,
+        ..Default::default()
+    };
+    let mut count = 0;
+    let mut viewer = GstViewer::new(&[codec], DecodePolicy::PreferHardware, |_| {
+        count += 1;
+        Ok(())
+    })
+    .unwrap();
+    // Inject a missing factory instead of depending on the machine's GPU availability.
+    let missing = DecoderInfo {
+        name: "rainremotemissinggpu",
+        hardware: true,
+    };
+    viewer.backends.retain(|(_, d)| !d.hardware);
+    viewer.backends.insert(0, (codec, missing));
+    assert!(matches!(
+        viewer
+            .present(&config, frame(1, true, key.data.clone()))
+            .unwrap(),
+        Presentation::Presented(_)
+    ));
+    assert_eq!(viewer.failed, vec![(codec, missing)]);
+    assert!(!viewer.active_decoder().unwrap().hardware);
+    // Simulate losing a working device on a dependent frame. A valid software decoder
+    // exists but must not be given that delta, or report a presentation.
+    let lost = DecoderInfo {
+        name: "rainremotelostgpu",
+        hardware: true,
+    };
+    viewer.current = Some(Decoder {
+        config,
+        backend: lost,
+        pipeline: Transform::new(
+            "caps=\"application/octet-stream\" ! identity name=decoder",
+            60,
+        )
+        .unwrap(),
+    });
+    for n in 2..=3 {
+        assert_eq!(
+            viewer
+                .present(&config, frame(n, false, delta.data.clone()))
+                .unwrap(),
+            Presentation::NeedKeyframe
+        );
+        assert!(viewer.active_decoder().is_none());
+    }
+    assert!(viewer.failed.contains(&(codec, lost)));
+    assert!(matches!(
+        viewer
+            .present(&config, frame(4, true, key.data.clone()))
+            .unwrap(),
+        Presentation::Presented(_)
+    ));
+    drop(viewer);
+    assert_eq!(count, 2);
+    let mut attempts = 0;
+    let mut viewer = GstViewer::new(&[codec], DecodePolicy::Software, |_| {
+        attempts += 1;
+        Err(io::ErrorKind::BrokenPipe.into())
+    })
+    .unwrap();
+    assert_eq!(
+        viewer
+            .present(&config, frame(1, true, key.data))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::BrokenPipe
+    );
+    assert!(viewer.active_decoder().is_none());
+    drop(viewer);
+    assert_eq!(attempts, 1);
+}
+
+#[cfg(all(feature = "hwdecode", feature = "h264"))]
+#[test]
+#[ignore = "target machine only: requires a real H.264 GPU decoder and x264enc"]
+fn hardware_only_h264_on_device() {
+    let codecs = [Codec::H264];
+    let mut enc = GstEncoder::new(&codecs).unwrap();
+    let mut viewer = GstViewer::new(&codecs, DecodePolicy::HardwareOnly, |image| {
+        assert_eq!(image.dimensions(), (1280, 720));
+        assert!(image.get_pixel(100, 100)[0].abs_diff(160) < 25);
+        Ok(())
+    })
+    .unwrap();
+    for n in 1..=10 {
+        let image = RgbImage::from_pixel(1280, 720, image::Rgb([160, 70, n as u8]));
+        let f = enc.encode(request(Codec::H264, n == 1), &image).unwrap();
+        let config = VideoConfig {
+            codec: Codec::H264.into(),
+            config_id: 1,
+            size: Some(f.size),
+            first_seq: 1,
+            ..Default::default()
+        };
+        let frame = VideoFrame {
+            seq: n,
+            config_id: 1,
+            key: f.key,
+            data: f.data,
+            ..Default::default()
+        };
+        assert!(matches!(
+            viewer.present(&config, frame).unwrap(),
+            Presentation::Presented(_)
+        ));
+        assert!(viewer.active_decoder().unwrap().hardware);
+    }
+    eprintln!("{:?}", viewer.active_decoder());
+}
+
+#[test]
+fn rgb_rejects_wrong_dimensions_and_corrupt_buffers() {
+    gst::init().unwrap();
+    let caps = gstreamer_video::VideoInfo::builder(gstreamer_video::VideoFormat::Rgb, 2, 2)
+        .build()
+        .unwrap()
+        .to_caps()
+        .unwrap();
+    let sample = |flags| {
+        // 2 x RGB plus 2 padding bytes per row.
+        let mut data =
+            gst::Buffer::from_slice(vec![1u8, 2, 3, 4, 5, 6, 0, 0, 7, 8, 9, 10, 11, 12, 0, 0]);
+        data.make_mut().set_flags(flags);
+        gst::Sample::builder().caps(&caps).buffer(&data).build()
+    };
+    let valid = sample(gst::BufferFlags::empty());
+    assert_eq!(
+        pipeline::rgb(&valid, None).unwrap().as_raw(),
+        &(1..=12).collect::<Vec<_>>()
+    );
+    let wrong = Size {
+        width: 3,
+        height: 2,
+        scale: 1.,
+    };
+    assert!(pipeline::rgb(&valid, Some(wrong)).is_err());
+    for flags in [gst::BufferFlags::CORRUPTED, gst::BufferFlags::DECODE_ONLY] {
+        assert!(pipeline::rgb(&sample(flags), None).is_err());
+    }
+}

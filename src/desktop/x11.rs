@@ -122,7 +122,10 @@ impl Screen {
             .check()
             .map_err(io::Error::other)
     }
-    pub fn position(&self, x: f64, y: f64) -> io::Result<()> {
+}
+
+impl super::native::Device for Screen {
+    fn position(&mut self, x: f64, y: f64) -> io::Result<()> {
         let s = self.size()?;
         self.event(
             xproto::MOTION_NOTIFY_EVENT,
@@ -131,7 +134,7 @@ impl Screen {
             (y * f64::from(s.height - 1)).round() as i16,
         )
     }
-    pub fn toggle(&self, key: Switch, pressed: bool) -> io::Result<()> {
+    fn toggle(&mut self, key: Switch, pressed: bool) -> io::Result<()> {
         let (kind, detail) = match key {
             Switch::Key(code @ 1..=247) => (xproto::KEY_PRESS_EVENT, (code + 8) as u8),
             Switch::Button(id @ 0..=2) => (xproto::BUTTON_PRESS_EVENT, id as u8 + 1),
@@ -139,7 +142,7 @@ impl Screen {
         };
         self.event(kind + u8::from(!pressed), detail, 0, 0)
     }
-    pub fn scroll(&self, horizontal: bool, steps: i32) -> io::Result<()> {
+    fn scroll(&mut self, horizontal: bool, steps: i32) -> io::Result<()> {
         let id = if horizontal { 6 } else { 4 } + u8::from(steps > 0);
         for _ in 0..steps.unsigned_abs() {
             self.event(xproto::BUTTON_PRESS_EVENT, id, 0, 0)?;
@@ -147,7 +150,7 @@ impl Screen {
         }
         Ok(())
     }
-    pub fn text(&self, _text: &str) -> io::Result<()> {
+    fn text(&mut self, _text: &str) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
     }
 }

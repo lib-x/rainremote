@@ -1,13 +1,16 @@
 # rainremote
 
-[Rust API](https://docs.rs/rainremote) · [crate](https://crates.io/crates/rainremote) · [RRP v1 规范](proto/rainremote/v1/rainremote.proto) · [接入契约](docs/protocol.md) · [设计审查](docs/review.md) · [迁移说明](PORTING.md)
+[Rust API](https://docs.rs/rainremote) · [crate](https://crates.io/crates/rainremote) · [RRP v1 规范](proto/rainremote/v1/rainremote.proto) · [接入契约](docs/protocol.md) · [平台、编码与硬解](https://github.com/lib-x/rainremote/blob/v0.1.1/docs/features.md) · [设计审查](docs/review.md) · [迁移说明](PORTING.md)
 
 可嵌入 Rust 程序的远程桌面 Host / Client SDK。应用提供安全连接、身份来源、UI 和平台实现；SDK 负责握手、授权状态机、控制互斥、输入校验、分帧、背压和视频自适应。不启动监听服务、不接管运行时，不与 RustDesk 线级互通。
 
 ```sh
-cargo add rainremote@0.1                  # 仅协议与会话
-cargo add rainremote@0.1 --features jpeg  # 另加 JPEG 查看端
-cargo add rainremote@0.1 --features desktop # 另加原生桌面，含 jpeg
+# 选一组。默认不链接桌面或 GStreamer。
+cargo add rainremote@0.1.1                               # 协议、会话和认证
+cargo add rainremote@0.1.1 --features desktop            # X11 / Windows / macOS + JPEG
+cargo add rainremote@0.1.1 --features wayland,h264       # Linux Portal + H.264 / JPEG
+cargo add rainremote@0.1.1 --features h264,hwdecode      # 可硬解的查看端，无需采集后端
+cargo add rainremote@0.1.1 --features desktop,wayland,video,hwdecode # 桌面全选
 ```
 
 在源码仓库执行 `cargo run --locked --features jpeg --example consent`。它用同一份 Host 策略，分别走一次本地确认和一次预授权直连，完成 JPEG 编解码与呈现回执。只使用进程内画布，不接触实际桌面。见 [examples/consent.rs](examples/consent.rs)。
@@ -112,20 +115,25 @@ fn click<P: HostPlatform>(s: &mut HostSession<P>, id: ConsentId, choice: Consent
 - **非阻塞 `Read + Write`**：`Connection::new(endpoint, secure_stream)`。可读、可写和定时器触发时 `step(elapsed)`，传距上次驱动的单调时间差，返回 `true` 即丢弃连接。通过 `endpoint()` 接 UI 和采集。批次有上限，有工作时继续驱动；不要把阻塞流传进去。
 - **Tokio / QUIC 双向流 / WebSocket / 自定义隧道**：直接驱动 `Endpoint::{advance, receive, next_chunk, eof}`，字节有序、可靠、双工。每片写完再取下一片，读写和定时器均需持续推进；审批、静止画面和背压期间也要推进。取消一段写到一半的消息时关流，不能拼入 `Bye`。详见[时序和故障处理](docs/protocol.md)。
 - **平台**：`HostPlatform + Capture` 决定打开、采集、编码和清理；控制端需提供 `Input`。`ClientPlatform::present` 同步呈现或返回 `Deferred`，异步完成后调用 `Client::presented`。可选服务通过两端 `event` 和 `send` 接入。仅在已实现且允许时声明能力。
-- **高刷**：默认上限 8 Mbps、30 fps、每流 4 帧。示例：`Host::with_limits(Limits::new(40_000_000, 240, 32))?`，客户端设置 `max_fps: 240, max_in_flight: 32, max_bitrate_bps: 40_000_000`。80 ms RTT + 4 ms 呈现时至少需 21 帧在途；大窗口不是目标积压量。协议上限 480 fps，**不是原生 JPEG 后端性能承诺**。
+- **高刷**：默认上限 8 Mbps、30 fps、每流 4 帧。示例：`Host::with_limits(Limits::new(40_000_000, 240, 32))?`，客户端设置 `max_fps: 240, max_in_flight: 32, max_bitrate_bps: 40_000_000`。80 ms RTT + 4 ms 呈现时至少需 21 帧在途；大窗口不是目标积压量。协议上限 480 fps，**不代表实际采集、编解码或显示帧率**。
 
 | 组合 | 随库提供 | 仍需宿主实现或验证 |
 |---|---|---|
 | 默认 | 纯会话核心、Protobuf 类型、调度、校验、非阻塞适配器 | 加密、信令/中继、权限、事件循环 |
-| `jpeg` | `desktop::JpegViewer::new(display_rgb8)`，同步回调成功才 ACK | 异步显示用自己的 `ClientPlatform`；裸 Wasm 提供外部时钟 |
-| `desktop` Linux X11 | `desktop::NativeDesktop::new(live_authorization_check)`，X11 根窗口、JPEG、XTEST 物理键鼠 | 回调须实时核实用户许可、未锁屏及目标桌面。拒绝 Wayland，X11 不提供 Text 注入 |
-| `desktop` Windows / macOS | 主显示器采集、JPEG、键鼠，使用 xcap 和 enigo | 屏幕录制、辅助功能、缩放、键位、锁屏等须目标设备验收 |
-| Wayland / 移动 / Web | 核心与平台接口，可用 JPEG 查看端 | Portal、系统投屏/输入许可、平台渲染与生命周期适配 |
-| 其他可选能力 | 协议和方向/状态/额度检查 | H.264/H.265/VP9/AV1 编解码、音频、文件落盘、剪贴板、显示器管理等实际 OS 服务 |
+| `jpeg` | `JpegEncoder`、`JpegViewer::new(display_rgb8)`、`RgbEncoder` trait | 同步显示后才返回成功；裸 Wasm 提供外部时钟 |
+| `x11`（含于 `desktop`）| Linux X11 根窗口、XTEST 物理键鼠、滚轮 | 只用于 X11，拒绝 Wayland；不提供 Text 注入 |
+| `native`（含于 `desktop`）| Windows / macOS 主显示器、键鼠，使用 xcap 和 enigo | 实机检查屏幕录制、辅助功能、DPI、布局、锁屏 |
+| `wayland` | Linux `NativeDesktop::portal`，XDG ScreenCast / RemoteDesktop + PipeWire | 只读只请求共享；控制要求额外键鼠授权。需要可用的系统 Portal，不能保证无人值守 |
+| `h264` / `h265` / `vp9` / `av1` | 可单选；`video` 开启四种。`GstEncoder` 软件编码，`GstViewer` 同步解码与显示 | GStreamer ≥ 1.20 SDK 和相应插件；显式选择 `new_with_encoder` 或 `portal_with_encoder` |
+| `hwdecode` | GPU 优先 / 仅 GPU，成功显示后 `active_decoder()` 返回实际选中的插件 | 需另选视频编码及安装驱动；不是硬编或零拷贝 |
+| 移动 / Web | 核心和平台接口，可选 JPEG 查看端 | 系统投屏、输入许可、平台渲染与生命周期适配 |
+| 其他可选能力 | 协议和方向/状态/额度检查 | 音频、文件落盘、剪贴板、显示器管理等实际 OS 服务 |
+
+`NativeDesktop::new` 仍默认 JPEG，`desktop` 不会自动请求 Wayland 权限。每次打开都需传入实时本地授权检查；锁屏、换用户、撤销时主动 `revoke()`。详见[可编译的两端接入示例、插件和验收清单](docs/features.md)。
 
 ## 开发
 
-MSRV 1.94，MIT。使用者不需要安装 `buf` 或 `protoc`。修改协议需 Buf 1.76.0，同步提交 `.proto` 和 `.binpb`：
+MSRV 1.94，MIT。`--all-features` 需要[系统开发包](docs/features.md)。使用者不需要安装 `buf` 或 `protoc`。修改协议需 Buf 1.76.0，同步提交 `.proto` 和 `.binpb`：
 
 ```sh
 scripts/proto.sh update
@@ -135,4 +143,4 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked --all-features
 ```
 
-忽略的 X11 测试只在**全新隔离的 Xvfb** 运行，不能对真实桌面执行。上线前按[审查中的放行条件](docs/review.md)验证实际部署环境。
+不要整体运行 `--ignored`：X11 测试只在**全新隔离的 Xvfb** 运行，Portal 测试用专用脚本。上线前按[审查中的放行条件](docs/review.md)验证实际部署环境。

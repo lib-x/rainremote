@@ -45,7 +45,10 @@ impl Screen {
         let image = self.screen.capture_image().map_err(io::Error::other)?;
         Ok(image::DynamicImage::ImageRgba8(image).into_rgb8())
     }
-    pub fn position(&mut self, x: f64, y: f64) -> io::Result<()> {
+}
+
+impl super::native::Device for Screen {
+    fn position(&mut self, x: f64, y: f64) -> io::Result<()> {
         let input = self.input()?;
         let (w, h) = input.main_display().map_err(io::Error::other)?;
         if w <= 0 || h <= 0 {
@@ -59,7 +62,7 @@ impl Screen {
             )
             .map_err(io::Error::other)
     }
-    pub fn toggle(&mut self, key: Switch, pressed: bool) -> io::Result<()> {
+    fn toggle(&mut self, key: Switch, pressed: bool) -> io::Result<()> {
         let direction = if pressed {
             Direction::Press
         } else {
@@ -77,7 +80,7 @@ impl Screen {
         }
         .map_err(io::Error::other)
     }
-    pub fn scroll(&mut self, horizontal: bool, steps: i32) -> io::Result<()> {
+    fn scroll(&mut self, horizontal: bool, steps: i32) -> io::Result<()> {
         self.input()?
             .scroll(
                 steps,
@@ -89,7 +92,7 @@ impl Screen {
             )
             .map_err(io::Error::other)
     }
-    pub fn text(&mut self, text: &str) -> io::Result<()> {
+    fn text(&mut self, text: &str) -> io::Result<()> {
         self.input()?.text(text).map_err(io::Error::other)
     }
 }

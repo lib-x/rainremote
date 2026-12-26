@@ -34,7 +34,7 @@ fn jpeg_is_validated_before_presentation() {
     viewer.present(&config, frame).unwrap();
     assert_eq!(images.len(), 1);
 }
-#[cfg(all(feature = "desktop", target_os = "linux"))]
+#[cfg(all(feature = "x11", target_os = "linux"))]
 #[test]
 #[ignore = "requires a disposable Xvfb server; never target a real desktop"]
 fn x11_roundtrip() {
@@ -58,16 +58,6 @@ fn x11_roundtrip() {
         },
     )
     .unwrap();
-    let sync = |h: &mut dyn Endpoint, c: &mut dyn Endpoint| {
-        for _ in 0..4 {
-            while let Some(b) = h.next_chunk() {
-                c.receive(&b).unwrap();
-            }
-            while let Some(b) = c.next_chunk() {
-                h.receive(&b).unwrap();
-            }
-        }
-    };
     sync(&mut h, &mut c);
     let id = h.pending_consent().unwrap().id.clone();
     h.respond(&id, ConsentDecision::Allow).unwrap();
@@ -97,4 +87,75 @@ fn x11_roundtrip() {
     assert!(!down());
     drop(c);
     assert_eq!(images[0].dimensions(), (640, 480));
+}
+
+#[cfg(all(feature = "x11", target_os = "linux"))]
+fn sync(h: &mut dyn Endpoint, c: &mut dyn Endpoint) {
+    for _ in 0..4 {
+        while let Some(b) = h.next_chunk() {
+            c.receive(&b).unwrap();
+        }
+        while let Some(b) = c.next_chunk() {
+            h.receive(&b).unwrap();
+        }
+    }
+}
+
+#[cfg(all(feature = "h264", feature = "x11", target_os = "linux"))]
+#[test]
+#[ignore = "requires a disposable Xvfb and H.264 plugins"]
+fn native_codec_switch_preserves_negotiated_scope() {
+    use desktop::{DecodePolicy, GstEncoder, GstViewer, NativeDesktop};
+    use std::time::Duration;
+    assert_eq!(std::env::var("RAINREMOTE_XVFB").as_deref(), Ok("1"));
+    let order = [Codec::H264, Codec::Jpeg];
+    let mut seen = Vec::new();
+    let viewer = GstViewer::new(&order, DecodePolicy::Software, |rgb| {
+        seen.push(rgb.dimensions());
+        Ok(())
+    })
+    .unwrap();
+    let req = p::OpenSession {
+        decoders: viewer.decoders(),
+        read_only: true,
+        ..Default::default()
+    };
+    let mut h = Host::new().accept(
+        Peer::new("xvfb", Access::View).unwrap(),
+        NativeDesktop::new_with_encoder(|| true, GstEncoder::new(&order).unwrap()),
+    );
+    let mut c = Client::new(viewer, req).unwrap();
+    sync(&mut h, &mut c);
+    let id = h.pending_consent().unwrap().id.clone();
+    h.respond(&id, ConsentDecision::Allow).unwrap();
+    sync(&mut h, &mut c);
+    assert!(h.platform_mut().input().is_none());
+    assert!(h.capture(0).unwrap());
+    sync(&mut h, &mut c);
+    assert_ne!(c.platform().active_decoder().unwrap().name, "jpeg");
+    for codec in [Codec::Jpeg, Codec::H264] {
+        c.send(p::VideoPreference {
+            decoders: vec![codec.into()],
+            max_size: Some(p::Size {
+                width: 320,
+                height: 240,
+                scale: 1.,
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+        sync(&mut h, &mut c);
+        h.advance(Duration::from_millis(500)).unwrap();
+        c.advance(Duration::from_millis(500)).unwrap();
+        assert!(h.capture(0).unwrap());
+        sync(&mut h, &mut c);
+        assert_eq!(
+            c.platform().active_decoder().unwrap().name == "jpeg",
+            codec == Codec::Jpeg
+        );
+        assert!(c.ready().unwrap().read_only);
+    }
+    h.eof().unwrap();
+    drop(c);
+    assert_eq!(seen, [(640, 480), (320, 240), (320, 240)]);
 }

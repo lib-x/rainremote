@@ -1350,3 +1350,26 @@ fn loopback_connection_drives_prompt_media_input_and_close() -> Result<(), Error
     assert_eq!(c.endpoint().platform().frames[0].1.data.len(), 90_000);
     Ok(())
 }
+
+#[test]
+fn local_revocation_cancels_platform_prompt_before_resume() {
+    let host = direct();
+    let mut h = host.accept(
+        peer(),
+        Desktop {
+            pending: true,
+            ..Default::default()
+        },
+    );
+    let mut c = viewer();
+    pump(&mut c, &mut h);
+    assert!(h.platform_pending());
+    h.platform_mut().blocked = true;
+    assert!(matches!(
+        h.advance(Duration::from_millis(1)),
+        Err(Error::Denied)
+    ));
+    assert_eq!((h.platform().opened, h.platform().closed), (1, 1));
+    assert!(matches!(h.resume(), Err(Error::NotReady)));
+    assert!(pair(&host).1.ready().is_some());
+}

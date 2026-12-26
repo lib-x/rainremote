@@ -683,7 +683,9 @@ impl<P: HostPlatform> Side for HostSession<P> {
         {
             return Err(Error::Denied);
         }
-        if self.phase.ready().is_some() && !self.platform.authorized() {
+        if matches!(self.phase, Phase::Opening { .. } | Phase::Ready(_))
+            && !self.platform.authorized()
+        {
             return Err(Error::Denied);
         }
         match &self.phase {

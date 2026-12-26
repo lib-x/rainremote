@@ -46,6 +46,38 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install ${{ env.RUST_TOOLCHAIN }} --profile minimal --component clippy,rustfmt
+      - if: runner.os == 'Linux'
+        name: Install GStreamer, codecs and Xvfb
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-plugins-{base,good,bad,ugly} gstreamer1.0-libav gstreamer1.0-pipewire gstreamer1.0-tools \
+            pipewire-bin dbus-daemon python3-venv xvfb xauth
+      - if: runner.os == 'macOS'
+        name: Install GStreamer SDK
+        run: brew install gstreamer
+      - if: runner.os == 'Windows'
+        name: Install GStreamer MSVC runtime and SDK
+        shell: pwsh
+        run: |
+          $files = [ordered]@{
+            'gstreamer-1.0-msvc-x86_64-1.26.11.msi' = '31cbc21fa0950b5c1e79c80959b2799805cb05a7a35953a13a9f790776137605'
+            'gstreamer-1.0-devel-msvc-x86_64-1.26.11.msi' = 'af0a0720692052aaf5fb0cf2847ef34a87016ef0f914328d516f049e6c86f587'
+          }
+          foreach ($file in $files.Keys) {
+            $path = Join-Path $env:RUNNER_TEMP $file
+            curl.exe -fsSL --retry 3 "https://gstreamer.freedesktop.org/data/pkg/windows/1.26.11/msvc/$file" -o $path
+            if ((Get-FileHash $path).Hash -ne $files[$file]) { throw "Unexpected SDK checksum" }
+            $install = Start-Process -Wait -PassThru msiexec -ArgumentList "/i `"$path`" /quiet /norestart ADDLOCAL=ALL INSTALLDIR=C:\gstreamer\"
+            if ($install.ExitCode -notin 0,3010) { throw "MSI: $($install.ExitCode)" }
+          }
+          $pc = Get-ChildItem 'C:\gstreamer' -Recurse -Filter 'gstreamer-1.0.pc' | Select-Object -First 1
+          if (!$pc) { throw 'No GStreamer MSVC pkg-config metadata' }
+          $sdk = $pc.Directory.Parent.Parent.FullName
+          "$sdk\bin" >> $env:GITHUB_PATH
+          "PKG_CONFIG_PATH=$sdk\lib\pkgconfig" >> $env:GITHUB_ENV
+          "GSTREAMER_1_0_ROOT_MSVC_X86_64=$sdk" >> $env:GITHUB_ENV
+      - run: cargo +${{ env.RUST_TOOLCHAIN }} test --locked --features desktop
       - run: cargo +${{ env.RUST_TOOLCHAIN }} test --locked --all-features
       - run: cargo +${{ env.RUST_TOOLCHAIN }} clippy --locked --all-features --all-targets -- -D warnings
       - if: runner.os == 'Linux'
@@ -58,9 +90,17 @@ jobs:
           cargo doc --locked --all-features --no-deps
           cargo test --locked
           cargo run --locked --features jpeg --example consent
-          sudo apt-get update -qq
-          sudo apt-get install -y xvfb xauth
-          xvfb-run -a -s '-screen 0 640x480x24' env RAINREMOTE_XVFB=1 XDG_SESSION_TYPE=x11 cargo test --locked --all-features --test desktop -- --ignored
+          for feature in jpeg x11 native wayland gst h264 h265 vp9 av1 hwdecode h264,hwdecode; do
+            cargo check --locked --features "$feature"
+          done
+          cargo test --locked --all-features --lib real_media -- --ignored --nocapture
+          RAINREMOTE_ISOLATED_BUS=1 DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null/rainremote-test-bus \
+            cargo test --locked --all-features --test portal missing_portal -- --ignored
+          python3 -m venv "$RUNNER_TEMP/portal"
+          echo 'dbus-next==0.2.3 --hash=sha256:58948f9aff9db08316734c0be2a120f6dc502124d9642f55e90ac82ffb16a18b' | \
+            "$RUNNER_TEMP/portal/bin/pip" install --require-hashes --only-binary=:all: -r /dev/stdin
+          "$RUNNER_TEMP/portal/bin/python" scripts/portal-fixture.py
+          xvfb-run -a -s '-screen 0 640x480x24' env RAINREMOTE_XVFB=1 XDG_SESSION_TYPE=x11 cargo test --locked --all-features --test desktop -- --ignored --test-threads=1
 
   msrv:
     runs-on: ubuntu-latest
@@ -69,4 +109,5 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install 1.94.0 --profile minimal
+      - run: sudo apt-get update -qq && sudo apt-get install -y libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
       - run: cargo +1.94.0 test --locked --all-features

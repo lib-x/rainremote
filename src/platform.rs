@@ -151,8 +151,9 @@ pub trait HostPlatform: Capture {
     /// # Errors
     /// Refuse unavailable or unauthorized desktops. Never switch desktop on a read-only open.
     fn open(&mut self, peer: &Peer, request: &OpenSession) -> io::Result<Opening>;
-    /// Cheap local consent/privacy check. Revoke explicitly on a lock, permission loss or
-    /// desktop switch. Backends must also check at the actual OS side-effect boundary.
+    /// Cheap local consent/privacy check while opening (including a pending system prompt)
+    /// or active. An outstanding prompt alone is not a revocation. Revoke explicitly on lock,
+    /// permission loss or desktop switch. Also check at the actual OS side-effect boundary.
     fn authorized(&self) -> bool {
         true
     }

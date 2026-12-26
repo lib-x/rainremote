@@ -1,6 +1,6 @@
 [package]
 name = "rainremote"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT"
@@ -8,12 +8,22 @@ description = "Embeddable, transport-independent remote desktop host and client 
 repository = "https://github.com/lib-x/rainremote"
 keywords = ["remote-desktop", "streaming", "protobuf", "cross-platform"]
 categories = ["network-programming", "multimedia::video"]
-include = ["src/**", "proto/**", "buf.yaml", "scripts/proto.sh", "build.rs", "examples/*.rs", "tests/*.rs", "README.md", "LICENSE", "PORTING.md", "docs/*.md"]
+include = ["src/**", "proto/**", "buf.yaml", "scripts/proto.sh", "scripts/portal-fixture.py", "build.rs", "examples/*.rs", "tests/*.rs", "README.md", "LICENSE", "PORTING.md", "docs/*.md"]
 
 [features]
 default = []
 jpeg = ["dep:image"]
-desktop = ["jpeg", "dep:x11rb", "dep:xcap", "dep:enigo"]
+desktop = ["x11", "native"]
+x11 = ["jpeg", "dep:x11rb"]
+native = ["jpeg", "dep:xcap", "dep:enigo"]
+wayland = ["gst", "dep:ashpd", "dep:tokio", "dep:futures-util"]
+gst = ["jpeg", "dep:gstreamer", "dep:gstreamer-app", "dep:gstreamer-video"]
+h264 = ["gst"]
+h265 = ["gst"]
+vp9 = ["gst"]
+av1 = ["gst"]
+video = ["h264", "h265", "vp9", "av1"]
+hwdecode = ["gst"]
 
 [[example]]
 name = "consent"
@@ -28,11 +38,19 @@ argon2 = { version = "0.5.3", default-features = false, features = ["alloc", "ze
 image = { version = "0.25.10", default-features = false, features = ["jpeg"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+futures-util = { version = "0.3", default-features = false, optional = true }
+ashpd = { version = "0.14.3", features = ["remote_desktop", "screencast"], optional = true }
+tokio = { version = "1", features = ["rt", "time", "sync", "macros", "net"], optional = true }
 x11rb = { version = "0.14", features = ["xtest"], optional = true }
 
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
 xcap = { version = "0.11", optional = true }
 enigo = { version = "0.6", default-features = false, features = ["platform_specific"], optional = true }
+
+[target.'cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))'.dependencies]
+gstreamer = { version = "0.25", features = ["v1_20"], optional = true }
+gstreamer-app = { version = "0.25", features = ["v1_20"], optional = true }
+gstreamer-video = { version = "0.25", features = ["v1_20"], optional = true }
 
 [build-dependencies]
 prost-build = "0.14.6"

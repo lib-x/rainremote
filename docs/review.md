@@ -1,6 +1,6 @@
 # Rust review：RRP v1 与可嵌入会话 SDK
 
-**结论**：原草案的有序传输、能力协商、桌面代次和按流反馈值得保留。最关键的修正是把身份、用户许可、设备控制权拆成三个不同的决定。下列缺陷已在首版代码中处理，测试与 Clippy 检查见 [CI](../.github/workflows/ci.yml) 和 [回归映射](../PORTING.md)。这是单进程单桌面权威的 SDK，不是带中继、系统权限管理和硬编驱动的完整产品。
+**结论**：原草案的有序传输、能力协商、桌面代次和按流反馈值得保留。最关键的修正是把身份、用户许可、设备控制权拆成三个不同的决定。下列缺陷已在对应版本中处理，测试与 Clippy 检查见 [CI](../.github/workflows/ci.yml) 和 [回归映射](../PORTING.md)。这是单进程单桌面权威的 SDK，不是带中继、系统权限管理和硬编驱动的完整产品。
 
 审查依据：[DDIA 第二版](https://ddia.vonng.com/) 第 2 章「定义非功能性需求」、第 5 章「编码与演化」、第 8 章「事务」、第 9 章「分布式系统的麻烦」、第 10 章「一致性与共识」、第 12–13 章流处理与端到端约束、第 14 章「做正确的事情」；以及 [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/)。这些是推演依据，不是特定产品性能保证。
 
@@ -90,3 +90,44 @@ client.presented(stream_id, displayed_seq, queue_decode_render_time)?;
 - **SDK 包**：格式、Buf lint/描述符一致性、Clippy、默认/完整特性与 MSRV 测试、示例、隔离 Xvfb、文档和打包通过。首版尚无旧发布版供 `buf breaking` 做历史比较。
 - **接入方上线**：另验端到端身份校验、拒绝早期数据、密码限流、权限即时撤销、实际平台输入释放、物理设备负载和弱网。文件能力必须另验路径隔离、落盘、崩溃恢复和结果未知后的对账。缺少证据时关闭相关能力，不依赖协议声明代替实现。
 - **停止条件**：旧批准误生效、同时两个控制者、未授权媒体、丢抬键、提前成功或存储对账失败。先撤销连接和禁止新写，再在实际设备或文件系统核实恢复；不自动重放输入，不用回滚程序代替恢复副作用。
+
+## 0.1.1 增量审查：平台与媒体
+
+**结论**：复用 v1 的编码值、授权和关键帧恢复语义，Buf `FILE` 对照 `v0.1.0`，没有线级变化。编译开关是可叠加的依赖选择，不是授权或实机能力声明。下面三项影响用户隐私、控制权和呈现正确性，均在适配器放行前修复或设防。
+
+### 7. Must fix：系统提示和缓存不得延长授权（`src/host.rs:686`，`src/desktop/portal.rs:117,160,234`）
+
+**依据**：DDIA 第 9、14 章。**失败时序**：已允许应用申请 → OS 仍在提示时本地撤销 → 旧实现只检查 Ready；或 OS 撤销后合成器不再产帧，重同步却把缓存当作新授权。**修正**：在等待和活跃阶段检查授权；会话关闭信号抢占工作，设备通道、管线错误或 EOS 失效后，连缓存关键帧也不能再取。发送前仍检查授权；已交给外部网络的数据不可追回。
+
+```rust
+if matches!(self.phase, Phase::Opening { .. } | Phase::Ready(_)) && !self.platform.authorized() {
+    return Err(Error::Denied);
+}
+```
+
+**回归**：`local_revocation_cancels_platform_prompt_before_resume`、`real_media_portal_cache_is_inaccessible_after_revocation`、`private_portal_roundtrip`。后者在隔离总线先只读再控制，真实 PipeWire 合成 640×480，指针按 320×240 映射至 (319,239)，源仍运行时发 `Closed`，断言再采集被拒绝。
+
+### 8. Must fix：输入回执丢失不等于没有按键（`src/desktop/portal.rs:93,152`，`src/host.rs:744`）
+
+**依据**：DDIA 第 9、10 章。**失败时序**：合成器已按下 → D-Bus 回执超时 → 重发可能重复触发快捷键，放行下一控制者又可能遗留修饰键。**修正**：单在途、有限等待、失败后不重试；结果未知时 `close` 报错，控制槽保持隔离。先由本机核验键鼠和桌面状态，不能靠重连当作恢复。
+
+```rust
+if done.recv_timeout(INPUT_TIMEOUT).is_err() {
+    self.uncertain = true;
+    return Err(io::ErrorKind::TimedOut.into());
+}
+```
+
+**回归**：`unknown_input_fences_without_replay`、`failed_release_fences_all_clones`。没有收到回复时不能产生第二次写入。
+
+### 9. Must fix：插件存在不是已硬解，解码也不是已显示（`src/desktop/media/mod.rs:324,432,488`）
+
+**依据**：DDIA 第 5、13 章；Rust API Guidelines `C-FEATURE`、`C-CUSTOM-TYPE`。**失败时序**：注册了插件但设备不支持 → 静默软件解码违反强制策略；或预测帧失去参考链后交给另一解码器，仍回 ACK 导致坏画面无法恢复。**修正**：明确 `DecodePolicy`，取编译、白名单与运行时插件交集；仅在独立帧尝试相同编码的候选，硬解失败的候选在本会话内不再选。显示错误不换解码器重画。成功点放到回调之后：
+
+```rust
+(self.display)(image)?;
+self.shown = Some(backend);
+Ok(Presentation::Presented(now.elapsed()))
+```
+
+**回归**：`strict_hardware_policy_never_offers_software`、`real_media_failed_gpu_waits_for_keyframe_and_display_errors_are_final`、`rgb_rejects_wrong_dimensions_and_corrupt_buffers`、`native_codec_switch_preserves_negotiated_scope`。模拟设备故障只验恢复语义；真实驱动运行 `hardware_only_h264_on_device`，另测吞吐和尾延迟。未验收的环境保持 `Software` 或关闭该适配器。
