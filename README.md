@@ -1,0 +1,138 @@
+# rainremote
+
+[Rust API](https://docs.rs/rainremote) · [crate](https://crates.io/crates/rainremote) · [RRP v1 规范](proto/rainremote/v1/rainremote.proto) · [接入契约](docs/protocol.md) · [设计审查](docs/review.md) · [迁移说明](PORTING.md)
+
+可嵌入 Rust 程序的远程桌面 Host / Client SDK。应用提供安全连接、身份来源、UI 和平台实现；SDK 负责握手、授权状态机、控制互斥、输入校验、分帧、背压和视频自适应。不启动监听服务、不接管运行时，不与 RustDesk 线级互通。
+
+```sh
+cargo add rainremote@0.1                  # 仅协议与会话
+cargo add rainremote@0.1 --features jpeg  # 另加 JPEG 查看端
+cargo add rainremote@0.1 --features desktop # 另加原生桌面，含 jpeg
+```
+
+在源码仓库执行 `cargo run --locked --features jpeg --example consent`。它用同一份 Host 策略，分别走一次本地确认和一次预授权直连，完成 JPEG 编解码与呈现回执。只使用进程内画布，不接触实际桌面。见 [examples/consent.rs](examples/consent.rs)。
+
+## 1. 创建两端
+
+同一桌面只创建一个 `Host`，连接间共享其克隆。**每条连接新建** `HostSession` 和 `Client`。下例的 `verified_id` 必须来自已经验明对端身份的安全通道，而不是用户在客户端填的名字。预授权只针对指定身份和范围。
+
+```rust
+use rainremote::{Access, Client, ClientPlatform, ConsentMode, ConsentRequest,
+    Error, Host, HostPlatform, HostSession, Peer, proto::{Capability, Codec, OpenSession}};
+use std::time::Duration;
+
+fn authority() -> Host {
+    Host::new().with_consent(|r: &ConsentRequest| {
+        match r.identity.as_str() {
+            "managed-display" if r.access() == Access::View
+                && r.capabilities() & !Capability::Adaptive.mask() == 0 => ConsentMode::Unattended,
+            "support" => ConsentMode::Ask(Duration::from_secs(30)),
+            _ => ConsentMode::Deny,
+        }
+    })
+}
+
+fn accept<P: HostPlatform>(host: &Host, verified_id: &str, os: P) -> Result<HostSession<P>, Error> {
+    let access = match verified_id {
+        "support" => Access::Control,
+        "managed-display" => Access::View,
+        _ => return Err(Error::Denied),
+    };
+    let peer = Peer::new(verified_id, access)?.valid_for(Duration::from_secs(900));
+    Ok(host.accept(peer, os))
+}
+
+fn connect<V: ClientPlatform>(viewer: V, read_only: bool) -> Result<Client<V>, Error> {
+    Client::new(viewer, OpenSession {
+        read_only,
+        decoders: vec![Codec::Jpeg.into()],
+        capabilities: Some(Capability::Adaptive.mask()),
+        ..Default::default()
+    })
+}
+```
+
+`Host::new()` 不指定策略时，**所有会话（包括只读）默认逐次确认 30 秒**。无人值守控制的做法是给一台已注册设备签发短期 `Access::Control`，在 `ConsentPolicy` 中核验其身份、目标和能力后返回 `Unattended`。这只跳过本地应用弹窗，不跳过认证、正在使用的控制权或操作系统授权。需要追踪具体操作者时不要共用同一密码或设备标识。
+
+## 2. Token、固定密码或自定义认证
+
+不能直接使用外部身份时，改用 `require_login` / `with_login`。必须先建立**验证过服务端身份的加密连接**，禁用 0-RTT、明文回退和消息日志。中继若能解密流量就能得到凭据。`Login` 传递应用凭据，不是操作系统密码。每条连接只允许一次尝试。
+
+```rust
+use rainremote::{Access, BearerToken, Client, ClientPlatform, Credentials, Error,
+    FixedPassword, Host, HostPlatform, HostSession, Peer, proto::OpenSession};
+
+fn token_host<P: HostPlatform>(host: &Host, os: P, token: Vec<u8>) -> Result<HostSession<P>, Error> {
+    let auth = BearerToken::new(token, Peer::new("support", Access::Control)?)?;
+    Ok(host.require_login(auth, os))
+}
+fn token_client<V: ClientPlatform>(viewer: V, req: OpenSession, token: Vec<u8>) -> Result<Client<V>, Error> {
+    Client::with_login(viewer, req, Credentials::token(token)?)
+}
+fn password_host<P: HostPlatform>(host: &Host, os: P, phc: String) -> Result<HostSession<P>, Error> {
+    let auth = FixedPassword::from_phc(phc, Peer::new("support", Access::Control)?)?;
+    Ok(host.require_login(auth, os))
+}
+fn password_client<V: ClientPlatform>(viewer: V, req: OpenSession, secret: Vec<u8>) -> Result<Client<V>, Error> {
+    Client::with_login(viewer, req, Credentials::password("", secret)?)
+}
+```
+
+- `BearerToken` 用本地预置高熵随机值（至少 128 bit 熵，16–4096 字节）。`FixedPassword` 只接受本地 Argon2id v19 PHC 记录、独立随机盐至少 16 字节、用户名为空。客户端从安全存储或本地输入获取凭据，SDK 不会自己弹窗。
+- 多账号、逐设备 token、过期和实时吊销：实现 `Authenticator::{supports, authenticate, still_valid}`。认证失败或服务不可用时拒绝，`still_valid` 只查本地实时状态。异步身份提供方可在外层验证后用 `accept`。
+- **在握手之前**执行连接配额、跨连接限速与失败退避。密码验证同步且有内存成本，在有并发上限的 worker 驱动，不要在 UI 或共享事件循环验证密码。密钥存储、轮换、审计和 TLS 均由宿主负责。
+
+## 3. 接 UI 或无 UI 事件循环
+
+| 事件 | 应用动作 |
+|---|---|
+| `session.pending_consent()` 有新 `id` | 克隆快照给 UI，显示验证过的 `identity`、目标、控制/查看以及每项敏感能力。倒计时取 `consent_remaining()`。没有申请时撤掉旧弹窗。 |
+| 用户选择 | 用原 `id` 调 `respond`。`Allow` 按此次范围；`ViewOnly` 只给画面与自适应反馈；`Restrict` 勾选子集；`Deny` 拒绝。迟到点击 `StaleConsent` 直接丢弃。 |
+| `session.platform_pending()` | 这是系统授权或后端初始化，系统答复后调用 `session.resume()`，不得用远端消息替用户通过。 |
+| `client.status()` | `Connecting → Opening → AwaitingApproval / Platform → Ready`，中间步骤可省略。`Busy` 可让用户选择 `retry` 只看或取消；`Closed(code)` 需要新连接。不要自动抢占或循环弹窗。 |
+| `Ready` | 只按 `read_only`、`capabilities`、`desktop_epoch` 启用控件。Host 驱动 `capture(0)` 或 `capture_next(n)`；Client 通过 `send` 发操作。焦点丢失发送 `ReleaseAll`。 |
+| 文件邀约 `pending_file()` | 任一端用 `respond_file(&offer.id, FileDecision::Accept / Decline)`，无人值守也要有存储配额与本地策略。接受 ≠ 已写盘。 |
+| 取消、锁屏、撤权 | 主动结束用 `Endpoint::close()`；被控端 `session.revoke()` 先清理后移交。`host.fenced()` 为真时停止接收控制，核实输入和显示状态后人工恢复。 |
+
+```rust
+use rainremote::{ConsentDecision, ConsentId, Error, HostPlatform, HostSession};
+
+// 点击事件交给持有该会话的线程。先更新时间，处理已到达的取消或撤权。
+fn click<P: HostPlatform>(s: &mut HostSession<P>, id: ConsentId, choice: ConsentDecision)
+    -> Result<(), Error> {
+    match s.respond(&id, choice) {
+        Err(Error::StaleConsent) => Ok(()), // 不要拿现在的新 id 代替旧 id
+        other => other,
+    }
+}
+```
+
+## 4. 驱动网络与平台
+
+- **非阻塞 `Read + Write`**：`Connection::new(endpoint, secure_stream)`。可读、可写和定时器触发时 `step(elapsed)`，传距上次驱动的单调时间差，返回 `true` 即丢弃连接。通过 `endpoint()` 接 UI 和采集。批次有上限，有工作时继续驱动；不要把阻塞流传进去。
+- **Tokio / QUIC 双向流 / WebSocket / 自定义隧道**：直接驱动 `Endpoint::{advance, receive, next_chunk, eof}`，字节有序、可靠、双工。每片写完再取下一片，读写和定时器均需持续推进；审批、静止画面和背压期间也要推进。取消一段写到一半的消息时关流，不能拼入 `Bye`。详见[时序和故障处理](docs/protocol.md)。
+- **平台**：`HostPlatform + Capture` 决定打开、采集、编码和清理；控制端需提供 `Input`。`ClientPlatform::present` 同步呈现或返回 `Deferred`，异步完成后调用 `Client::presented`。可选服务通过两端 `event` 和 `send` 接入。仅在已实现且允许时声明能力。
+- **高刷**：默认上限 8 Mbps、30 fps、每流 4 帧。示例：`Host::with_limits(Limits::new(40_000_000, 240, 32))?`，客户端设置 `max_fps: 240, max_in_flight: 32, max_bitrate_bps: 40_000_000`。80 ms RTT + 4 ms 呈现时至少需 21 帧在途；大窗口不是目标积压量。协议上限 480 fps，**不是原生 JPEG 后端性能承诺**。
+
+| 组合 | 随库提供 | 仍需宿主实现或验证 |
+|---|---|---|
+| 默认 | 纯会话核心、Protobuf 类型、调度、校验、非阻塞适配器 | 加密、信令/中继、权限、事件循环 |
+| `jpeg` | `desktop::JpegViewer::new(display_rgb8)`，同步回调成功才 ACK | 异步显示用自己的 `ClientPlatform`；裸 Wasm 提供外部时钟 |
+| `desktop` Linux X11 | `desktop::NativeDesktop::new(live_authorization_check)`，X11 根窗口、JPEG、XTEST 物理键鼠 | 回调须实时核实用户许可、未锁屏及目标桌面。拒绝 Wayland，X11 不提供 Text 注入 |
+| `desktop` Windows / macOS | 主显示器采集、JPEG、键鼠，使用 xcap 和 enigo | 屏幕录制、辅助功能、缩放、键位、锁屏等须目标设备验收 |
+| Wayland / 移动 / Web | 核心与平台接口，可用 JPEG 查看端 | Portal、系统投屏/输入许可、平台渲染与生命周期适配 |
+| 其他可选能力 | 协议和方向/状态/额度检查 | H.264/H.265/VP9/AV1 编解码、音频、文件落盘、剪贴板、显示器管理等实际 OS 服务 |
+
+## 开发
+
+MSRV 1.94，MIT。使用者不需要安装 `buf` 或 `protoc`。修改协议需 Buf 1.76.0，同步提交 `.proto` 和 `.binpb`：
+
+```sh
+scripts/proto.sh update
+scripts/proto.sh check                   # 有历史版本可再传旧 .binpb 路径
+cargo fmt --check
+cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo test --locked --all-features
+```
+
+忽略的 X11 测试只在**全新隔离的 Xvfb** 运行，不能对真实桌面执行。上线前按[审查中的放行条件](docs/review.md)验证实际部署环境。

@@ -1,0 +1,632 @@
+// RRP v1 (Rain Remote Protocol)
+//
+// 本文件是规范本身：消息定义加上实现规则。"必须 / 不得" 是兼容性要求。
+// 行为参考与草案来源见 PORTING.md。RRP 不与 RustDesk 或其他项目线级互通。
+//
+
+// ─── 1. 传输与安全 ─────────────────────────────────────────────────────────
+// 一条可靠、有序的双工字节流 (TCP / TLS / QUIC 双向流 / 隧道 / WebSocket
+// 二进制消息；WebSocket 消息边界无意义)。
+// 加密和服务端身份验证由宿主完成。外部已认证连接使用带权限的 Peer；可选
+// token/固定密码登录只用于已校验服务器身份的加密流，禁止 0-RTT、明文和自动降级。
+// 认证结果是授权上限，非控制权。不得记录凭据、回显、转发或用作 OS 解锁。
+//
+
+// ─── 2. 分帧 ───────────────────────────────────────────────────────────────
+// 连接建立后双方各先发 4 字节 "RRP1"，收到其他内容立即断开。之后全部是帧：
+//
+//   u8  type      bit7 = MORE (同类型消息还有后续分片)，bit0..6 = MessageType
+//   u32 length    大端，本帧载荷长度
+//   [length]      载荷；拼齐所有分片后按该类型的 protobuf 消息解码
+//
+// - 发送分片 16384 字节。接收单帧上限 1 MiB。
+// - 单条消息上限 64 KiB。Hello 后 VideoFrame 最多 32 MiB、Clipboard 最多 9 MiB、
+//   CursorShape 最多 1 MiB。禁止空 MORE 分片。
+// - 未拼完的消息缓存合计上限 64 MiB。按类型分别重组；同一类型的两条消息
+//   不得交错，不同类型的帧可以穿插。
+// - 超限、长度截断、protobuf 解码失败：发 Bye{PROTOCOL 或 TOO_LARGE} 后断开。
+// - 未知 type：丢弃整条消息。未知字段：按 protobuf 规则忽略。
+//
+
+// ─── 3. 会话状态机 ─────────────────────────────────────────────────────────
+//   C -> S  ClientHello
+//   S -> C  [LoginContinue]    (仅非零 login_method，必须与客户端所选方法一致)
+//   C -> S  [Login]            (仅收到匹配的 LoginContinue 后，限一次)
+//   S -> C  ServerHello | Bye{VERSION/DENIED}
+//   C -> S  OpenSession
+//   S -> C  SessionState*      (审批、初始化或等待系统授权期间)
+//   S -> C  SessionReady | SessionBusy | Bye
+//   SessionBusy 后可重发 OpenSession（例如改为只读），或发 Bye。任何重试均重新审批。
+//   SessionReady 之后：
+//   S -> C  DisplayList, DesktopList (按能力), VideoConfig, VideoFrame...
+//   C -> S  FrameAck, 输入, 其他请求
+//
+// - 版本取双方范围交集的最大值。本版本 min = max = 1。
+// - SessionReady 之前只允许 Hello、上述登录交换、OpenSession、SessionState、Heartbeat、
+//   Bye、Error，以及响应 OpenSession 的 SessionReady / SessionBusy。
+// - 心跳：完成 ServerHello 后每 1 秒一次，5 秒收不到任何心跳即断开。
+// - Hello（含登录）总超时 5 秒。等待 OpenSession 或 Busy 重试最多 30 秒。
+// - 审批由被控端独立决定（逐次确认、已预授权直连、拒绝）。审批仅在本地答复，
+//   不发送审批凭据；等待期间不预占控制权，不打开平台。超时、取消和断线撤销申请。
+//   完成审批后重新竞争控制权，随后等待 OS 授权最多 120 秒。心跳不续期。
+// - 任何原因结束会话时，服务端必须释放该会话按下的全部键、鼠标键、手柄和笔，
+//   并恢复它修改过的显示设置。
+// - 同一时刻最多一个控制会话。被接管方收到 Bye{REPLACED}。
+//   只有原控制会话释放输入、恢复显示成功，才可授权下一控制者；可拒绝接管。
+//   服务端可以另外接受只读会话。授权来自宿主，不信任 Hello、read_only=false 或 takeover。
+// - 可靠桌面 profile 每个 Ready 对应一个非零 desktop_epoch。锁屏、授权变更、切换
+//   隐私边界时结束旧会话并重新授权，禁止跨会话重放输入、剪贴板或文件操作。
+//
+
+// ─── 4. 发送优先级与流控 ───────────────────────────────────────────────────
+// 优先级：控制/输入/光标 > 音频 > 视频 > 剪贴板/文件。高优先级帧在低优先级
+// 消息的分片之间插入。
+// - 控制队列上限 1024 条，超过视为连接失效。
+// - 队尾的 PointerMove 可被同 stream 的新 PointerMove 覆盖；PointerDelta、
+//   Wheel 仅在不溢出、范围合法时可累加。不得跨按键或按钮事件合并。
+// - 音频队列上限 16 包，满了丢最旧的。剪贴板/文件队列上限 4 条，满了通知发送方稍后再试。
+// - VideoConfig 与其帧同队列，禁止配置越过旧帧。发送总积压最多 64 MiB。
+// - 视频按 stream 独立流控：未确认帧数达到 frame_window 时停止编码，只保留
+//   最新原始帧。已编码的预测帧不得单独丢弃；一旦丢弃，下一帧必须是关键帧。
+//
+
+// ─── 5. 输入校验 (服务端强制) ──────────────────────────────────────────────
+// - desktop_epoch 与当前值不一致的输入直接丢弃。
+// - 只读会话的输入、剪贴板写入、上传、分辨率和显示器切换一律拒绝
+//   (Error{DENIED})。只读不得写入麦克风、改变电源状态或选择虚拟桌面。
+// - 浮点数必须是有限值；超出各字段范围的消息丢弃并回 Error{PROTOCOL}。
+// - 锁屏和受保护桌面沿用现有后端限制，协议层不得绕过。
+//
+
+// ─── 6. 反馈与自适应 (可靠桌面 profile) ──────────────────────────────────
+// - FrameAck 按 stream 累计，仅在呈现成功后发送；重复/过期 ACK 无效，未来 ACK
+//   是协议错误。seq 不因更换 VideoConfig 归零。首帧和配置变化后均需关键帧。
+// - 不比较两台机器的绝对时钟。Host 本地发帧到 ACK 的耗时包含排队和渲染，
+//   不是纯网络 RTT。心跳 echo/held 辅助估算 RTT。无反馈不能视为零丢包。
+// - CAPABILITY_ADAPTIVE：FrameAck 可带接收时长；Client 可按连接上报 NetworkFeedback。
+//   逐字段可缺省，同一连接 report_id 从 1 递增，旧报告忽略；可靠流不得用
+//   消息序号推测底层丢包率。策略只供参考，Host 持有最终限额，不得超过本地上限。
+// - 拥塞优先减少编码预算和排队，慢渲染优先降低帧率；持续健康才逐步恢复。
+//   码率为连接总预算；窗口按 stream 计算。没有可用窗口时不采集、不编码。
+//   网络恢复不重放过期输入；不可恢复的媒体断链从新会话关键帧重新开始。
+//
+// ─── 7. 可靠桌面 profile ───────────────────────────────────────────────
+// - v1 仅使用可靠流，不协商 Datagram、RemoteAuth、SecureAttention，不传 OS 凭据。
+// - OpenSession 的上限为硬约束，0 代表采用服务端上限。SessionReady 回填三者
+//   交集；VideoPreference 只在此范围内调整。未启用 Stats 也能协商高帧率。
+// - frame_window 范围 1..64。按网络 RTT + 呈现时间选取，例如 240 fps、80 ms
+//   RTT、4 ms 呈现至少需要 ceil(240 * 0.084) = 21 帧。窗口不是预分配的帧缓存。
+// - 每流顺序解码，不允许 B 帧重排。允许只呈现最新已解码图像，累计确认到该帧。
+//   解码器失步用 KeyframeRequest.discard_through 归还信用，不计为成功呈现。
+// - 具体状态、截止、重试、文件和扩展规则见 docs/protocol.md。
+
+syntax = "proto3";
+
+package rainremote.v1;
+
+// ─── 类型号与能力位 ────────────────────────────────────────────────────────
+// 帧头 type 字段的取值。名称 MESSAGE_TYPE_X 对应消息 X。编号只增不改。
+
+enum MessageType {
+  MESSAGE_TYPE_UNSPECIFIED = 0;
+  MESSAGE_TYPE_CLIENT_HELLO = 1;
+  MESSAGE_TYPE_SERVER_HELLO = 2;
+  MESSAGE_TYPE_BYE = 3;
+  MESSAGE_TYPE_HEARTBEAT = 4;
+  MESSAGE_TYPE_OPEN_SESSION = 5;
+  MESSAGE_TYPE_SESSION_READY = 6;
+  MESSAGE_TYPE_SESSION_BUSY = 7;
+  MESSAGE_TYPE_SESSION_STATE = 8;
+  MESSAGE_TYPE_ERROR = 9;
+  reserved 10, 11, 24, 25; // 未发布草案中的远程凭据/安全桌面消息；不得复用
+  MESSAGE_TYPE_DESKTOP_LIST = 12;
+  MESSAGE_TYPE_VIEWER_STATS = 13;
+  MESSAGE_TYPE_HOST_STATS = 14;
+  MESSAGE_TYPE_NETWORK_FEEDBACK = 15;
+  MESSAGE_TYPE_POINTER_MOVE = 16;
+  MESSAGE_TYPE_POINTER_BUTTON = 17;
+  MESSAGE_TYPE_KEY = 18;
+  MESSAGE_TYPE_KEY_CHORD = 19;
+  MESSAGE_TYPE_WHEEL = 20;
+  MESSAGE_TYPE_TEXT = 21;
+  MESSAGE_TYPE_RELEASE_ALL = 22;
+  MESSAGE_TYPE_POINTER_DELTA = 23;
+  MESSAGE_TYPE_GAMEPAD = 26;
+  MESSAGE_TYPE_PEN = 27;
+  MESSAGE_TYPE_TOUCH = 28;
+  MESSAGE_TYPE_LOGIN_CONTINUE = 29;
+  MESSAGE_TYPE_LOGIN = 30;
+  MESSAGE_TYPE_CLIPBOARD = 32;
+  MESSAGE_TYPE_CLIPBOARD_REQUEST = 33;
+  MESSAGE_TYPE_CLIPBOARD_RESULT = 34;
+  MESSAGE_TYPE_FILE_START = 35;
+  MESSAGE_TYPE_FILE_ENTRY = 36;
+  MESSAGE_TYPE_FILE_DATA = 37;
+  MESSAGE_TYPE_FILE_END = 38;
+  MESSAGE_TYPE_FILE_RESULT = 39;
+  MESSAGE_TYPE_AUDIO_PACKET = 40;
+  MESSAGE_TYPE_AUDIO_CONTROL = 41;
+  MESSAGE_TYPE_CLIPBOARD_MIRROR = 42;
+  MESSAGE_TYPE_MIC_PACKET = 43;
+  MESSAGE_TYPE_FILE_ACCEPT = 44;
+  MESSAGE_TYPE_DISPLAY_LIST = 48;
+  MESSAGE_TYPE_SELECT_DISPLAY = 49;
+  MESSAGE_TYPE_VIEWPORT_REQUEST = 50;
+  MESSAGE_TYPE_VIEWPORT_RESULT = 51;
+  MESSAGE_TYPE_VIDEO_CONFIG = 56;
+  MESSAGE_TYPE_VIDEO_FRAME = 57;
+  MESSAGE_TYPE_FRAME_ACK = 58;
+  MESSAGE_TYPE_KEYFRAME_REQUEST = 59;
+  MESSAGE_TYPE_VIDEO_PREFERENCE = 60;
+  MESSAGE_TYPE_CURSOR_SHAPE = 72;
+  MESSAGE_TYPE_CURSOR_POSITION = 73;
+  // 80..127 留给扩展
+}
+
+// Hello.capabilities 的位序号从 1 开始：mask = 1 << (value - 1)，0 不占用能力位。
+// 双方都声明的能力才可用；发送未协商能力的消息视为协议错误。
+
+enum Capability {
+  CAPABILITY_UNSPECIFIED = 0;
+  CAPABILITY_AUDIO = 1; // AudioControl, AudioPacket
+  CAPABILITY_CURSOR = 2; // CursorShape, CursorPosition
+  CAPABILITY_DISPLAYS = 3; // DisplayList, SelectDisplay
+  CAPABILITY_VIEWPORT = 4; // ViewportRequest, ViewportResult
+  CAPABILITY_CLIPBOARD = 5; // Clipboard, ClipboardRequest, ClipboardResult
+  CAPABILITY_CLIPBOARD_RICH = 6; // Clipboard.html / png
+  CAPABILITY_FILES_UPLOAD = 7; // File* 客户端 -> 服务端
+  CAPABILITY_FILES_DOWNLOAD = 8; // File* 服务端 -> 客户端
+  CAPABILITY_POINTER_DELTA = 9;
+  CAPABILITY_SECURE_ATTENTION = 10; // 预留
+  CAPABILITY_REMOTE_AUTH = 11; // 预留，不传 OS 凭据或锁屏文本
+  CAPABILITY_CLIPBOARD_MIRROR = 12;
+  CAPABILITY_STATS = 13; // ViewerStats, HostStats
+  CAPABILITY_GAMEPAD = 14;
+  CAPABILITY_PEN = 15;
+  CAPABILITY_MICROPHONE = 16;
+  CAPABILITY_MULTI_STREAM = 17; // 同时推最多 4 个 stream
+  CAPABILITY_DATAGRAM = 18; // 第 7 节，预留
+  CAPABILITY_ADAPTIVE = 19; // NetworkFeedback、FrameAck.receive_us
+  CAPABILITY_TOUCH = 20;
+  CAPABILITY_DESKTOP_LIST = 21;
+}
+
+enum Code {
+  CODE_UNSPECIFIED = 0;
+  CODE_NORMAL = 1;
+  CODE_VERSION = 2;
+  CODE_DENIED = 3;
+  CODE_REPLACED = 4;
+  CODE_PROTOCOL = 5;
+  CODE_UNAVAILABLE = 6;
+  CODE_TOO_LARGE = 7;
+  CODE_INPUT_RELEASE_FAILED = 8; // 隔离控制权；核实恢复前不得再接受控制会话
+  CODE_TIMEOUT = 9;
+  CODE_APPROVAL_DENIED = 10; // 本地拒绝，区别于认证失败
+  CODE_APPROVAL_TIMEOUT = 11; // 需要用户重新申请
+}
+
+enum Codec {
+  CODEC_UNSPECIFIED = 0;
+  CODEC_H264 = 1; // Annex B，关键帧带 SPS/PPS
+  CODEC_H265 = 2; // Annex B，关键帧带 VPS/SPS/PPS
+  CODEC_JPEG = 3; // 每帧独立
+  CODEC_VP9 = 4; // 单个压缩帧，无 IVF 头
+  CODEC_AV1 = 5; // 低开销 OBU，关键帧包含序列头
+}
+
+enum DesktopMode {
+  DESKTOP_MODE_UNSPECIFIED = 0; // 平台默认
+  DESKTOP_MODE_PHYSICAL = 1;
+  DESKTOP_MODE_VIRTUAL = 2;
+}
+
+enum Strategy {
+  STRATEGY_UNSPECIFIED = 0; // 自动
+  STRATEGY_LOW_LATENCY = 1;
+  STRATEGY_SMOOTH = 2;
+  STRATEGY_QUALITY_FIRST = 3;
+  STRATEGY_REFRESH_FIRST = 4;
+  STRATEGY_DATA_SAVER = 5;
+}
+
+// ─── 会话 ──────────────────────────────────────────────────────────────────
+
+message Size {
+  uint32 width = 1; // 物理像素，1..8192
+  uint32 height = 2; // 物理像素，1..8192
+  double scale = 3; // 0 视为 1.0
+}
+
+enum LoginMethod {
+  LOGIN_METHOD_UNSPECIFIED = 0; // 仅外部已认证连接，不允许匿名访问
+  LOGIN_METHOD_BEARER = 1;
+  LOGIN_METHOD_PASSWORD = 2;
+}
+
+message LoginContinue { // S -> C，确认选定方式，不代表授权
+  LoginMethod method = 1;
+}
+
+message Login { // C -> S，方式由本连接的 LoginContinue 固定
+  string username = 1; // 密码方式可空，最多 256 字节，无控制字符；Bearer 时必须为空
+  bytes secret = 2; // 1..4096 字节，原样验证，不做 Unicode 归一化
+}
+
+message ClientHello {
+  uint32 min_version = 1;
+  uint32 max_version = 2;
+  uint64 capabilities = 3;
+  string agent = 4; // 不可信，自述信息，不作为身份
+  string platform = 5; // 可选，非授权依据
+  LoginMethod login_method = 6;
+}
+
+message ServerHello {
+  uint32 version = 1; // 选定版本
+  uint64 capabilities = 2;
+  string agent = 3;
+  string platform = 4;
+  LoginMethod login_method = 5; // 必须与 ClientHello 一致
+}
+
+message Bye { // 双向。发出后关闭流
+  Code code = 1;
+  string reason = 2; // 给人看，程序只依据 code
+}
+
+message Heartbeat { // 双向
+  int64 time_us = 1; // 发送方会话时钟 (单调，从会话开始计)
+  int64 echo_us = 2; // 回显最近收到的对端 time_us，0 表示还没有
+  int64 held_us = 3; // 回显前持有了多久；RTT = now - echo - held
+}
+
+message Error { // 双向。非致命，会话继续
+  Code code = 1;
+  string message = 2;
+  bool retryable = 3;
+  uint64 request_id = 4; // ClipboardRequest 失败时关联其 id，其他为 0
+}
+
+message OpenSession { // C -> S
+  DesktopMode desktop = 1;
+  optional string output = 2; // DesktopOption.output
+  bool takeover = 3; // 仅表达意愿，不会自动撤销旧会话或跳过授权
+  bool standby = 4; // 让实体显示器待机；要求 VIRTUAL 且无 output
+  bool read_only = 5;
+  Size viewport = 6; // 客户端画面区域
+  repeated Codec decoders = 7; // 按偏好排序，至少一个
+  bool audio = 8;
+  Strategy strategy = 9;
+  uint32 max_fps = 10; // 1..480，单流整数帧率上限；0 为未指定
+  uint32 max_bitrate_bps = 11; // 连接视频总预算，0 为未指定
+  uint32 max_in_flight = 12; // 1..64，单流上限；0 为未指定
+  optional uint64 capabilities = 13; // 可进一步限制协商的能力；省略表示取 Hello 交集
+}
+
+message SessionBusy { // S -> C
+  bool takeover_available = 1;
+}
+
+message SessionReady { // S -> C
+  Size picture = 1;
+  DesktopMode desktop = 2;
+  string backend = 3;
+  bool read_only = 4;
+  bool cursor_embedded = 5; // true 时画面已含光标
+  uint64 desktop_epoch = 6; // 非零，本会话内不重复使用旧 epoch
+  uint32 frame_window = 7; // 1..64
+  repeated Codec encoders = 8;
+  bool standby = 9;
+  uint32 max_fps = 10; // 1..480，非零，非性能承诺
+  uint32 max_bitrate_bps = 11; // 非零，连接总视频预算上限
+  uint64 capabilities = 12; // 最终授权子集，客户端必须以此及 read_only 为准
+}
+
+message SessionState { // S -> C，状态变化时发完整快照
+  bool available = 1;
+  bool initializing = 2;
+  bool requires_consent = 3; // 需要在被控机上确认授权
+  bool locked = 4;
+  uint64 desktop_epoch = 5; // 隐私边界变化时递增
+  string reason = 6;
+  uint32 approval_timeout_ms = 7; // 非零：等待被控端审批，1..300000 ms，仅提示，截止以 Host 为准
+}
+
+message DesktopOption {
+  DesktopMode mode = 1;
+  string output = 2;
+  string label = 3;
+  bool available = 4;
+  string reason = 5; // 不可用原因
+  bool standby_supported = 6;
+}
+
+message DesktopList { // S -> C
+  repeated DesktopOption options = 1;
+}
+
+message ViewerStats { // C -> S
+  uint32 refresh_hz = 1; // 1..480，例如 144/165/240/360，0 表示未知
+}
+
+message HostStats { // S -> C，最多每秒一次
+  double capture_fps = 1;
+  uint32 fps_limit = 2;
+  string scene = 3;
+  uint32 target_bitrate_bps = 4; // 会话视频预算，不含音频、封装头
+  uint32 frame_window = 5; // 当前单流窗口，<= SessionReady.frame_window
+}
+
+// C -> S。可选，按窗口采样，建议每秒一次；缺测必须省略。
+message NetworkFeedback {
+  uint64 report_id = 1;
+  optional uint32 goodput_bps = 2; // 仅在链路有足够供给时估算的可持续有效吞吐
+  optional uint32 rtt_us = 3; // 传输层 RTT，不含渲染
+  optional uint32 loss_per_mille = 4; // 0..1000，含重传前丢包
+  optional uint32 jitter_us = 5; // 到达间隔抖动
+  optional uint32 queue_us = 6; // 客户端待渲染时长
+}
+
+// ─── 输入 (全部 C -> S) ────────────────────────────────────────────────────
+
+message PointerMove {
+  double x = 1; // 0..1，相对 stream 画面
+  double y = 2; // 0..1
+  uint64 desktop_epoch = 3;
+  uint32 stream_id = 4;
+}
+
+message PointerDelta {
+  sint32 dx = 1; // 客户端鼠标原始位移，右为正
+  sint32 dy = 2; // 下为正
+  uint64 desktop_epoch = 3;
+}
+
+message PointerButton {
+  uint32 button = 1; // 0 左，1 中，2 右
+  bool pressed = 2;
+  uint64 desktop_epoch = 3;
+}
+
+message Key {
+  uint32 evdev_code = 1; // Linux evdev，1..767，后端可进一步限制
+  bool pressed = 2; // 客户端不发自动重复
+  uint64 desktop_epoch = 3;
+}
+
+message KeyChord { // 依次按下再反序释放
+  repeated uint32 evdev_codes = 1; // 1..8 个，不重复
+  uint64 desktop_epoch = 2;
+}
+
+message Wheel {
+  double dx = 1; // 像素，右为正，-1000..1000 (同 DOM wheel)
+  double dy = 2; // 像素，下为正，-1000..1000
+  uint64 desktop_epoch = 3;
+}
+
+message Text {
+  string text = 1; // <= 16 KiB；控制字符只允许 \n \r \t
+  uint64 desktop_epoch = 2;
+}
+
+message ReleaseAll {} // 释放本会话按下的全部输入
+
+message Gamepad {
+  uint32 pad = 1; // 0..3
+  uint32 kind = 2; // 0 按键，1 摇杆轴，2 连接状态
+  uint32 index = 3; // 浏览器 Gamepad standard mapping
+  float value = 4; // 按键 0..1，轴 -1..1，连接 0 或 1
+  uint64 desktop_epoch = 5;
+}
+
+message Pen { // 描述笔的状态，随后的指针事件使用它
+  bool near = 1;
+  float pressure = 2; // 0..1
+  sint32 tilt_x = 3; // -90..90 度
+  sint32 tilt_y = 4; // -90..90 度
+  float twist = 5; // 0..359 度
+  uint64 desktop_epoch = 6;
+}
+
+enum TouchPhase {
+  TOUCH_PHASE_UNSPECIFIED = 0;
+  TOUCH_PHASE_START = 1;
+  TOUCH_PHASE_MOVE = 2;
+  TOUCH_PHASE_END = 3;
+  TOUCH_PHASE_CANCEL = 4;
+}
+
+message Touch {
+  uint32 contact_id = 1; // 0..15，同一 stream 内唯一
+  TouchPhase phase = 2;
+  double x = 3; // 0..1
+  double y = 4;
+  uint64 desktop_epoch = 5;
+  uint32 stream_id = 6;
+}
+
+// ─── 剪贴板 ────────────────────────────────────────────────────────────────
+
+message Clipboard { // 双向
+  uint64 id = 1; // 发送方分配，非 0 递增，每方向最多一条未确认
+  string text = 2; // <= 64 KiB
+  string html = 3; // <= 64 KiB，需 CAPABILITY_CLIPBOARD_RICH
+  bytes png = 4; // <= 8 MiB，需 CAPABILITY_CLIPBOARD_RICH
+  bool paste = 5; // 仅 C -> S：写入后执行粘贴
+  uint64 desktop_epoch = 6; // 仅 C -> S
+  uint64 response_to = 7; // 仅 S -> C 响应 ClipboardRequest，其他为 0
+}
+
+message ClipboardRequest { // C -> S，服务端回 Clipboard (response_to=id) 或 Error (request_id=id)
+  uint64 id = 1;
+}
+
+message ClipboardResult { // 接收方回应每条 Clipboard
+  uint64 id = 1;
+  string error = 2; // 空表示成功
+}
+
+message ClipboardMirror { // C -> S：开启后远端剪贴板变化时主动推送
+  bool enabled = 1;
+}
+
+// ─── 文件传输 ──────────────────────────────────────────────────────────────
+// 顺序：FileStart → 接收方 FileAccept → (FileEntry，FileData*)* → FileEnd → FileResult。
+// FileStart 只提供总量和意图；收到明确接受之前不得发送路径或数据。
+// 接收方可交互确认或依据本地策略直接接受。FileAccept 不代表保存成功。
+// id 由发送方分配，两个方向各自编号。接收方可随时发带 error 的 FileResult
+// 中止。路径规则：相对路径，'/' 分隔，<= 2048 字节，<= 48 层，每段 <= 255；
+// 拒绝 "." ".."、\ : * ? " < > | 、控制字符、结尾空格或点、Windows 保留名。
+// 不覆盖已有文件，中止或断线时只清理未提交的临时内容。总大小上限 64 GiB。
+// 本地安全提交后才可回成功；回执丢失则发送方结果未知，不能自动重放。
+
+message FileStart {
+  uint32 id = 1; // 各方向独立非零递增，可靠 profile 每方向最多一个传输
+  uint64 total = 2; // 所有文件字节数
+  uint32 count = 3; // 条目数，1..4096
+  bool to_clipboard = 4; // 全部完成后放入接收方剪贴板
+}
+
+message FileAccept {
+  uint32 id = 1; // 仅文件接收方应答 FileStart；拒绝使用带 error 的 FileResult
+}
+
+message FileEntry {
+  uint32 id = 1;
+  string path = 2; // 父目录条目必须先出现
+  bool dir = 3;
+  uint64 size = 4;
+  uint32 mode = 5; // Unix 权限位，只取 0o777；0 用默认值
+  int64 mtime_ns = 6; // Unix 纳秒，0 表示未知
+}
+
+message FileData {
+  uint32 id = 1;
+  bytes data = 2; // <= 16000 字节，属于当前条目
+}
+
+message FileEnd {
+  uint32 id = 1;
+  string error = 2; // 非空表示发送方放弃
+}
+
+message FileResult {
+  uint32 id = 1;
+  string error = 2; // 空表示已保存
+}
+
+// ─── 音频 ──────────────────────────────────────────────────────────────────
+
+message AudioControl { // C -> S
+  bool enabled = 1; // 系统声音
+  bool microphone = 2; // 需 CAPABILITY_MICROPHONE
+}
+
+message AudioPacket { // S -> C
+  int64 pts_us = 1; // 与 VideoFrame、Heartbeat 同一时钟
+  bytes opus = 2; // 48 kHz 双声道，一个 Opus 包
+}
+
+message MicPacket { // C -> S
+  int64 pts_us = 1; // 客户端会话时钟
+  bytes opus = 2; // 48 kHz，单或双声道
+}
+
+// ─── 显示器与画面尺寸 ──────────────────────────────────────────────────────
+
+message Display {
+  string id = 1;
+  string name = 2;
+  sint32 x = 3; // 在全局布局中的位置
+  sint32 y = 4;
+  Size mode = 5;
+  bool primary = 6;
+  uint32 refresh_millihz = 7; // 物理刷新率，0 表示未知，支持 59.94 Hz 等
+}
+
+message DisplayList { // S -> C：开始时、变化时、应答 SelectDisplay
+  repeated Display displays = 1;
+  repeated string shown = 2; // 下标即 stream_id
+}
+
+message SelectDisplay { // C -> S
+  // 第 i 个 id 用 stream_id = i 推送。["*"] 表示全部拼成一个画面。
+  // 超过 1 个需要 CAPABILITY_MULTI_STREAM，最多 4 个。
+  repeated string ids = 1;
+}
+
+message ViewportRequest { // C -> S
+  uint64 id = 1;
+  Size size = 2; // restore=true 时忽略
+  bool restore = 3; // 恢复原分辨率
+}
+
+message ViewportResult { // S -> C
+  uint64 id = 1;
+  Size actual = 2;
+  string error = 3;
+}
+
+// ─── 视频与光标 ────────────────────────────────────────────────────────────
+
+message VideoConfig { // S -> C
+  uint32 config_id = 1; // 会话内全局递增
+  Codec codec = 2; // 必须在客户端 decoders 内
+  Size size = 3;
+  uint32 stream_id = 4; // 0..3
+  uint64 first_seq = 5; // 使用本配置的首帧，必须是关键帧
+}
+
+message VideoFrame { // S -> C
+  uint32 config_id = 1;
+  uint64 seq = 2; // 每个 stream 从 1 递增
+  int64 pts_us = 3; // 采集时间
+  bool key = 4;
+  bytes data = 5; // 一个完整访问单元
+  bool refresh = 6; // 静止画面的重编码
+}
+
+message FrameAck { // C -> S，实际呈现成功后发送，不是解码入队回执
+  uint64 seq = 1;
+  uint32 viewer_wait_us = 2; // 送入解码器到画出，0 表示未测量
+  uint32 stream_id = 3;
+  optional uint32 receive_us = 4; // 首分片到整帧的接收时长，不含呈现；仅 CAPABILITY_ADAPTIVE
+}
+
+// C -> S。画面静止时服务端也必须用缓存的最后一帧立即生成关键帧。
+// 新会话的首帧同样如此。
+
+message KeyframeRequest {
+  uint32 stream_id = 1;
+  uint64 discard_through = 2; // 0 仅请求关键帧；非零表示解码损坏，累计放弃到该 seq
+}
+
+message VideoPreference { // C -> S
+  Size max_size = 1; // 省略表示不缩放
+  Strategy strategy = 2;
+  repeated Codec decoders = 3; // 空表示不变，必须为 OpenSession.decoders 的子集
+  uint32 max_in_flight = 4; // 1..64，0 表示不变
+  uint32 max_bitrate_bps = 5; // 连接总预算上限，0 表示不变
+  uint32 max_fps = 6; // 单流上限，0 表示不变
+}
+
+message CursorShape { // S -> C，位置消息引用前必须先发
+  uint64 id = 1;
+  uint32 width = 2; // <= 256
+  uint32 height = 3; // <= 256
+  uint32 hot_x = 4;
+  uint32 hot_y = 5;
+  bytes png = 6;
+}
+
+message CursorPosition { // S -> C
+  uint64 shape_id = 1;
+  double x = 2; // 热点位置，0..1
+  double y = 3;
+  bool visible = 4;
+  uint32 stream_id = 5;
+  bool yours = 6; // 本客户端最后移动了它
+  bool baked = 7; // 画面里已有光标，客户端不要再画
+}

@@ -1,0 +1,284 @@
+use crate::proto::{NetworkFeedback, Strategy, VideoPreference};
+use std::time::Duration;
+
+/// Hard local ceilings. Client preferences may lower but never raise these limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Limits {
+    /// Shared encoded video bitrate across streams.
+    pub bitrate_bps: u32,
+    /// Maximum frames per second per stream.
+    pub fps: u32,
+    /// Maximum outstanding frames per stream, capped at 64.
+    pub window: u32,
+}
+
+impl Limits {
+    /// Construct a per-connection ceiling. Validated by [`crate::Host::with_limits`].
+    #[must_use]
+    pub const fn new(bitrate_bps: u32, fps: u32, window: u32) -> Self {
+        Self {
+            bitrate_bps,
+            fps,
+            window,
+        }
+    }
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            bitrate_bps: 8_000_000,
+            fps: 30,
+            window: 4,
+        }
+    }
+}
+
+/// Effective encoder targets for this instant, not guaranteed network throughput.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Quality {
+    /// Aggregate pacing budget in bits per second.
+    pub bitrate_bps: u32,
+    /// Maximum capture rate per stream.
+    pub fps: u32,
+    /// Current ACK window per stream.
+    pub window: u32,
+    /// Suggested JPEG quality, 1–100.
+    pub jpeg_quality: u8,
+    /// Suggested linear image size relative to the native resolution.
+    pub scale_percent: u8,
+}
+
+// Each decrease applies at most once per second, even when four streams all ACK.
+const COOLDOWN: Duration = Duration::from_secs(1);
+const RECOVERY: Duration = Duration::from_secs(3);
+// Each source has its own time base: never compare transport RTT to frame turnaround.
+#[derive(Default)]
+struct Delay {
+    baseline: Option<(Duration, Duration)>,
+    strikes: u8,
+}
+
+impl Delay {
+    fn elevated(&mut self, now: Duration, sample: Duration) -> bool {
+        let (at, base) = self.baseline.get_or_insert((now, sample));
+        if now.saturating_sub(*at) >= Duration::from_secs(30) || sample < *base {
+            (*at, *base) = (now, sample);
+        }
+        sample.saturating_sub(*base) > (*base / 3).max(Duration::from_millis(25))
+    }
+    fn persistent(&mut self, bad: bool) -> bool {
+        self.strikes = if bad {
+            self.strikes.saturating_add(1)
+        } else {
+            0
+        };
+        self.strikes >= 2
+    }
+}
+
+pub(crate) struct Adaptive {
+    ceiling: Limits,
+    requested: Limits,
+    strategy: Strategy,
+    current: Limits,
+    last_report: u64,
+    last_cut: Option<Duration>,
+    healthy_since: Option<Duration>,
+    last_sample: Option<Duration>,
+    heartbeat: Delay,
+    transport: Delay,
+    turnaround: Delay,
+    renderer: Delay,
+}
+
+impl Adaptive {
+    pub fn new(ceiling: Limits) -> Self {
+        Self {
+            ceiling,
+            requested: ceiling,
+            current: ceiling,
+            strategy: Strategy::Unspecified,
+            last_report: 0,
+            last_cut: None,
+            healthy_since: None,
+            last_sample: None,
+            heartbeat: Delay::default(),
+            transport: Delay::default(),
+            turnaround: Delay::default(),
+            renderer: Delay::default(),
+        }
+    }
+
+    pub fn configure(&mut self, ceiling: Limits, strategy: Strategy) {
+        *self = Self::new(ceiling);
+        self.strategy = strategy;
+        self.current = self.target();
+    }
+
+    fn target(&self) -> Limits {
+        let mut max = self.requested;
+        match self.strategy {
+            Strategy::LowLatency => max.window = max.window.min(2),
+            Strategy::DataSaver => {
+                max.bitrate_bps = max.bitrate_bps.min(1_500_000);
+                max.fps = max.fps.min(15);
+                max.window = max.window.min(2);
+            }
+            Strategy::QualityFirst => max.fps = max.fps.min(24),
+            _ => (),
+        }
+        max
+    }
+
+    pub fn preference(&mut self, pref: &VideoPreference) {
+        if pref.max_in_flight > 0 {
+            self.requested.window = pref.max_in_flight.min(self.ceiling.window);
+        }
+        if pref.max_bitrate_bps > 0 {
+            self.requested.bitrate_bps = pref.max_bitrate_bps.min(self.ceiling.bitrate_bps);
+        }
+        if pref.max_fps > 0 {
+            self.requested.fps = pref.max_fps.min(self.ceiling.fps);
+        }
+        self.strategy = pref.strategy();
+        let max = self.target();
+        if self.last_cut.is_none() {
+            self.current = max;
+        }
+        self.current.window = self.current.window.min(max.window);
+        self.current.fps = self.current.fps.min(max.fps);
+        self.current.bitrate_bps = self.current.bitrate_bps.min(max.bitrate_bps);
+    }
+
+    pub fn quality(&self) -> Quality {
+        let limits = self.current;
+        let quality_bias = match self.strategy {
+            Strategy::QualityFirst => 8,
+            Strategy::RefreshFirst | Strategy::DataSaver => -8,
+            _ => 0,
+        };
+        let (quality, scale) = match limits.bitrate_bps {
+            ..=750_000 => (40, 40),
+            750_001..=2_000_000 => (55, 60),
+            2_000_001..=4_000_000 => (68, 80),
+            _ => (80, 100),
+        };
+        Quality {
+            bitrate_bps: limits.bitrate_bps,
+            fps: limits.fps,
+            window: limits.window,
+            jpeg_quality: (quality + quality_bias) as u8,
+            scale_percent: scale,
+        }
+    }
+
+    fn render_limit(&self) -> Duration {
+        Duration::from_micros(1_500_000 / u64::from(self.current.fps))
+    }
+
+    pub fn report(&mut self, now: Duration, report: &NetworkFeedback) {
+        if report.report_id <= self.last_report {
+            return;
+        }
+        self.last_report = report.report_id;
+        let delayed = report.rtt_us.is_some_and(|us| {
+            self.transport
+                .elevated(now, Duration::from_micros(us.into()))
+        });
+        let network = delayed
+            || report.loss_per_mille.is_some_and(|n| n >= 30)
+            || report.jitter_us.is_some_and(|n| n >= 45_000)
+            || report
+                .goodput_bps
+                .is_some_and(|n| n < self.current.bitrate_bps);
+        let slow = report
+            .queue_us
+            .is_some_and(|n| Duration::from_micros(n.into()) > self.render_limit());
+        if self.transport.persistent(network || slow) {
+            self.reduce(now, network, report.goodput_bps);
+        } else if network || slow {
+            self.healthy_since = None;
+        } else if report.rtt_us.is_some()
+            || report.goodput_bps.is_some()
+            || report.loss_per_mille.is_some()
+        {
+            self.healthy(now);
+        }
+    }
+
+    pub fn rtt(&mut self, now: Duration, rtt: Duration) {
+        let delayed = self.heartbeat.elevated(now, rtt);
+        if self.heartbeat.persistent(delayed) {
+            self.reduce(now, true, None);
+        }
+    }
+
+    pub fn ack(&mut self, now: Duration, age: Duration, render: Duration, receive: Option<u32>) {
+        let slow = render > self.render_limit();
+        let elapsed = age.saturating_sub(render);
+        let network = (!elapsed.is_zero() && self.turnaround.elevated(now, elapsed))
+            || receive.is_some_and(|us| {
+                Duration::from_micros(us.into())
+                    > self.render_limit().max(Duration::from_millis(25))
+            });
+        let backlogged = self.turnaround.persistent(network);
+        if self.renderer.persistent(slow) || backlogged {
+            self.reduce(now, backlogged, None);
+        } else if network || slow {
+            self.healthy_since = None;
+        } else if !age.is_zero() {
+            self.healthy(now);
+        }
+    }
+
+    fn reduce(&mut self, now: Duration, network: bool, goodput: Option<u32>) {
+        self.healthy_since = None;
+        self.last_sample = Some(now);
+        if self
+            .last_cut
+            .is_some_and(|last| now.saturating_sub(last) < COOLDOWN)
+        {
+            return;
+        }
+        self.last_cut = Some(now);
+        let q = &mut self.current;
+        if network {
+            let budget = goodput.map_or(u32::MAX, |n| n / 10 * 8);
+            let floor = q.bitrate_bps.min(128_000);
+            q.bitrate_bps = (q.bitrate_bps / 10 * 7).min(budget).max(floor);
+        }
+        let factor =
+            if network && matches!(self.strategy, Strategy::Smooth | Strategy::RefreshFirst) {
+                9
+            } else {
+                7
+            };
+        q.fps = (q.fps * factor / 10).max(q.fps.min(3));
+        q.window = q.window.saturating_sub(1).max(1);
+    }
+
+    fn healthy(&mut self, now: Duration) {
+        if self
+            .last_sample
+            .is_none_or(|last| now.saturating_sub(last) > COOLDOWN * 2)
+        {
+            self.healthy_since = None;
+        }
+        self.last_sample = Some(now);
+        if now.saturating_sub(*self.healthy_since.get_or_insert(now)) < RECOVERY {
+            return;
+        }
+        self.healthy_since = Some(now);
+        let ceiling = self.target();
+        let q = &mut self.current;
+        q.bitrate_bps = q
+            .bitrate_bps
+            .saturating_add((ceiling.bitrate_bps / 16).max(1))
+            .min(ceiling.bitrate_bps);
+        q.fps = (q.fps + (ceiling.fps / 10).max(2)).min(ceiling.fps);
+        q.window = (q.window + (ceiling.window / 10).max(1)).min(ceiling.window);
+    }
+}
