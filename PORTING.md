@@ -37,10 +37,12 @@
 
 发布 SDK 不是对所有硬件和系统授权行为做了实机认证；部署门槛见 [review.md](docs/review.md)。
 
-## 0.1.0 → 0.1.1：只扩展本地适配器
+## 0.1.0 → 0.1.1：双角色桌面与可选适配器
 
 本次继续对照同一组源版本：`rustdesk-server/src/relay_server.rs` 只说明中继的职责，不据此推断客户端解码能力；`lightos-remote-desktop` 的 `src/backend/portal.rs`、`src/backend/portal/authorization.rs`、`src/server/media/encoder.rs`、`crates/media-codec/src/selection.rs` 区分了权限、插件发现和实际启用；`uu-remote-linux` 的 `src/viewer/{decoder,decoder_cli}.rs`、`src/{portal,wayland}.rs`、`tests/portal_input.c` 用来核对解码重建、显示器逻辑坐标和输入范围。仅参考行为。这里使用独立的 Rust trait、ashpd 会话与固定 GStreamer 管线，不启动外部解码器，不复制实现或测试素材。
 
 - RRP v1 描述符与 `v0.1.0` 相同。`desktop`、`NativeDesktop::new`、`JpegViewer` 和默认依赖保持原有选择。适配器和硬解候选均为可选；恢复 JPEG 时必须仍在双方协商范围，不能因缺少系统授权而悄悄更换桌面。
+- 双角色应用在每张本地桌面共享 `Host`。把 `Client::new(viewer, req)` 换成 `host.context().client(verified_target, viewer, req)`，`Client::with_login` 同理换为 `client_with_login`。仅升级依赖不会自动关联独立 Client。混合版本时旧端看不到新端的上下文；逐台覆盖所有出站入口后才具备完整的本地保证。见[双角色桌面与回环](docs/protocol.md#双角色桌面与回环)。
+- Client 的单次 Open 等待最多 425 秒；本地 OS 或输入清理失败时，该桌面拒绝新会话，包括只读和出站。处理 `Error::DesktopBusy` 与 `ClientStatus::Busy`，不能自动换成未绑定 Client 或绕开审批重连。
 - 自定义 `HostPlatform` 注意：在 `Opening::Pending` 等待期间也会检查 `authorized()`。它表示**继续这次申请**是否仍然获准，不能把“用户还没点 OS 对话框”误报为已经撤销。撤销为终态。不满足者需调整该回调；不要延迟到 `Ready` 才处理锁屏。
 - 选取 feature、系统依赖、强制硬解与实机测试见 [features.md](docs/features.md)。`private_portal_roundtrip` 仅在 `scripts/portal-fixture.py` 创建的私有环境运行；`native_codec_switch_preserves_negotiated_scope` 仅在隔离 Xvfb 运行。

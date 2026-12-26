@@ -1,5 +1,7 @@
 use crate::{
-    ClientPlatform, Credentials, Endpoint, Error, Packet, Presentation,
+    Access, ClientPlatform, Credentials, DesktopContext, DesktopPhase, Direction, Endpoint, Error,
+    Packet, Presentation, SessionId,
+    context::Registration,
     endpoint::{self, Link, Side},
     proto::{
         self, Capability, Code, Codec, LoginMethod, OpenSession, SessionReady, SessionState,
@@ -9,6 +11,10 @@ use crate::{
     validation,
 };
 use std::{collections::VecDeque, fmt, time::Duration};
+
+// Maximum approval + OS wait + one heartbeat deadline for the response. A peer
+// sending only heartbeats or fresh status text cannot hold a desktop forever.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(300 + 120 + 5);
 
 #[derive(Default)]
 struct Stream {
@@ -34,7 +40,7 @@ pub enum ClientStatus<'a> {
     },
     /// Platform initialization, OS permission or lock state; text fields are untrusted.
     Platform(&'a SessionState),
-    /// Another controller is active. Offer cancel or an explicit [`Client::retry`].
+    /// The target desktop is busy. Offer cancel or an explicit [`Client::retry`].
     Busy,
     /// Granted scope. This can be more restrictive than the request.
     Ready(&'a SessionReady),
@@ -50,6 +56,8 @@ pub struct Client<P: ClientPlatform> {
     login_method: LoginMethod,
     credentials: Option<Credentials>,
     request: OpenSession,
+    registration: Option<Registration>,
+    opening_started: Option<Duration>,
     busy: bool,
     waiting: Option<(SessionState, Duration)>,
     ready: Option<SessionReady>,
@@ -76,14 +84,16 @@ fn duration_us(time: Duration) -> u32 {
 }
 
 impl<P: ClientPlatform> Client<P> {
-    /// Offer the viewer's capabilities and open a session after version negotiation.
+    /// Standalone viewer. If the same surface can be hosted, use [`DesktopContext::client`]
+    /// instead so the desktop can prevent reverse sessions.
     ///
     /// # Errors
     /// Rejects invalid dimensions, codec lists, strategies, rates and audio offers.
     pub fn new(platform: P, request: OpenSession) -> Result<Self, Error> {
-        Self::start(platform, request, None)
+        Self::start(platform, request, None, None)
     }
-    /// Login on a server-authenticated encrypted stream. Never use plaintext or early data.
+    /// Standalone login on a server-authenticated encrypted stream. Never use plaintext or early data.
+    /// Use [`DesktopContext::client_with_login`] on desktops that also accept incoming sessions.
     /// No credentials are sent until the server confirms the requested method.
     ///
     /// # Errors
@@ -93,12 +103,13 @@ impl<P: ClientPlatform> Client<P> {
         request: OpenSession,
         credentials: Credentials,
     ) -> Result<Self, Error> {
-        Self::start(platform, request, Some(credentials))
+        Self::start(platform, request, Some(credentials), None)
     }
-    fn start(
+    pub(crate) fn start(
         platform: P,
         request: OpenSession,
         credentials: Option<Credentials>,
+        binding: Option<(&DesktopContext, &str)>,
     ) -> Result<Self, Error> {
         let login_method = credentials
             .as_ref()
@@ -109,6 +120,16 @@ impl<P: ClientPlatform> Client<P> {
         if request.audio && endpoint::scope(offered, &request) & Capability::Audio.mask() == 0 {
             return Err(Error::Unsupported);
         }
+        let registration = binding
+            .map(|(context, target)| {
+                context.register(
+                    Direction::Outgoing,
+                    target,
+                    Access::for_request(request.read_only),
+                    DesktopPhase::Opening,
+                )
+            })
+            .transpose()?;
         let mut link = Link::default();
         link.send(proto::ClientHello {
             login_method: login_method.into(),
@@ -125,6 +146,8 @@ impl<P: ClientPlatform> Client<P> {
             credentials,
             login_method,
             request,
+            registration,
+            opening_started: None,
             busy: false,
             waiting: None,
             ready: None,
@@ -136,6 +159,10 @@ impl<P: ClientPlatform> Client<P> {
             mirror: false,
             cleaned: false,
         })
+    }
+    /// Local snapshot key on a context-bound client. None after close or for standalone viewers.
+    pub fn session_id(&self) -> Option<SessionId> {
+        self.registration.as_ref().map(|r| r.id)
     }
     /// Inspect the current state without a callback or a UI toolkit.
     pub fn status(&self) -> ClientStatus<'_> {
@@ -183,7 +210,8 @@ impl<P: ClientPlatform> Client<P> {
     /// Retry after `SessionBusy`, for example with `read_only` set.
     ///
     /// # Errors
-    /// Refuses a second open on an active or pending desktop.
+    /// Refuses a second open on an active or pending desktop. A local direction conflict
+    /// returns [`Error::DesktopBusy`] without enqueueing a request or consuming the retry.
     pub fn retry(&mut self, request: OpenSession) -> Result<(), Error> {
         if !self.busy {
             return Err(Error::NotReady);
@@ -195,7 +223,16 @@ impl<P: ClientPlatform> Client<P> {
         {
             return Err(Error::Unsupported);
         }
-        self.link.send(request.clone())?;
+        if let Some(registration) = &self.registration {
+            registration.reserve(Access::for_request(request.read_only))?;
+        }
+        if let Err(e) = self.link.send(request.clone()) {
+            if let Some(registration) = &self.registration {
+                registration.busy();
+            }
+            return Err(e);
+        }
+        self.opening_started = Some(self.link.now);
         self.request = request;
         self.busy = false;
         Ok(())
@@ -369,6 +406,15 @@ impl<P: ClientPlatform> Side for Client<P> {
     fn link_mut(&mut self) -> &mut Link {
         &mut self.link
     }
+    fn check(&self) -> Result<(), Error> {
+        if self
+            .opening_started
+            .is_some_and(|since| self.link.now.saturating_sub(since) >= OPEN_TIMEOUT)
+        {
+            return Err(Error::Timeout);
+        }
+        Ok(())
+    }
     fn dispatch(&mut self, p: Packet, received_in: Duration) -> Result<(), Error> {
         match &p {
             Packet::LoginContinue(v) if self.link.features.is_none() => {
@@ -400,6 +446,7 @@ impl<P: ClientPlatform> Side for Client<P> {
                 if self.request.audio && !self.link.has(Capability::Audio) {
                     return Err(Error::Unsupported);
                 }
+                self.opening_started = Some(self.link.now);
                 return self.link.send(self.request.clone());
             }
             Packet::Error(_) if self.ready.is_none() => (),
@@ -411,6 +458,10 @@ impl<P: ClientPlatform> Side for Client<P> {
                 return Err(Error::Protocol("expected hello or retry"));
             }
             Packet::SessionBusy(_) if self.ready.is_none() => {
+                self.opening_started = None;
+                if let Some(registration) = &self.registration {
+                    registration.busy();
+                }
                 self.waiting = None;
                 self.busy = true;
             }
@@ -432,8 +483,12 @@ impl<P: ClientPlatform> Side for Client<P> {
                     return Err(Error::Denied);
                 }
                 self.link.features = Some(allowed);
+                self.opening_started = None;
                 self.waiting = None;
                 self.ready = Some(v.clone());
+                if let Some(registration) = &self.registration {
+                    registration.ready(v);
+                }
                 self.audio = self.request.audio && self.link.has(Capability::Audio);
             }
             _ if self.ready.is_none() => return Err(Error::NotReady),
@@ -469,11 +524,19 @@ impl<P: ClientPlatform> Side for Client<P> {
     fn cleanup(&mut self) -> Result<(), Error> {
         if !self.cleaned {
             self.cleaned = true;
+            let registration = self.registration.take();
+            if let Some(r) = &registration {
+                r.closing();
+            }
             self.credentials = None;
+            self.opening_started = None;
             self.waiting = None;
             self.ready = None;
             self.busy = false;
             self.platform.close();
+            if let Some(r) = registration {
+                r.released();
+            }
         }
         Ok(())
     }

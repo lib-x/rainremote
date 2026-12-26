@@ -1,7 +1,9 @@
 use crate::{
     Access, Authenticator, ConsentDecision, ConsentId, ConsentMode, ConsentPolicy, ConsentRequest,
-    Credentials, Endpoint, Error, HostPlatform, Limits, Opening, Packet, Peer, Quality,
+    Credentials, DesktopContext, DesktopPhase, Direction, Endpoint, Error, HostPlatform, Limits,
+    Opening, Packet, Peer, Quality, SessionId,
     adaptive::Adaptive,
+    context::Registration,
     endpoint::{self, Link, Side},
     proto::{self, Capability, Code, LoginMethod, OpenSession, SessionReady},
     transfer::Transfers,
@@ -9,34 +11,26 @@ use crate::{
     video::Video,
     wire::SentFrame,
 };
-use std::{
-    fmt, io,
-    sync::{
-        Arc,
-        atomic::{AtomicU8, AtomicU64, Ordering},
-    },
-    time::Duration,
-};
-
-const FREE: u8 = 0;
-const TAKEN: u8 = 1;
-const FENCED: u8 = 2;
-
-#[derive(Debug, Default)]
-struct Gate {
-    control: AtomicU8,
-    epoch: AtomicU64,
-}
+use std::{fmt, io, sync::Arc, time::Duration};
 
 /// An authority for a single desktop. Share clones for all connections to that desktop.
 ///
 /// The exclusive control lease is process-local. Multiple processes require an external
 /// arbiter at the actual input device. New controllers cannot preempt cleanup.
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub struct Host {
-    gate: Arc<Gate>,
+    context: DesktopContext,
     limits: Limits,
     consent: Option<Arc<dyn ConsentPolicy>>,
+}
+impl Default for Host {
+    fn default() -> Self {
+        Self {
+            context: DesktopContext::new(),
+            limits: Limits::default(),
+            consent: None,
+        }
+    }
 }
 impl fmt::Debug for Host {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -52,6 +46,12 @@ impl Host {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+    /// Shared local context for UI snapshots and **all** outgoing viewers on this desktop.
+    /// Clone it freely. Independent `Host` instances cannot see each other's sessions.
+    #[must_use]
+    pub fn context(&self) -> &DesktopContext {
+        &self.context
     }
     /// Create an authority with local limits for each connection.
     ///
@@ -106,7 +106,7 @@ impl Host {
             link: Link::default(),
             phase: Phase::Hello,
             method: LoginMethod::Unspecified,
-            controller: false,
+            registration: None,
             next_stream: 0,
             decoders: Vec::new(),
             policy: Adaptive::new(self.limits),
@@ -121,7 +121,7 @@ impl Host {
     /// True after an unconfirmed release or restoration. Requires operator recovery.
     #[must_use]
     pub fn fenced(&self) -> bool {
-        self.gate.control.load(Ordering::Acquire) == FENCED
+        self.context.fenced()
     }
 }
 
@@ -159,7 +159,7 @@ pub struct HostSession<P: HostPlatform> {
     link: Link,
     phase: Phase,
     method: LoginMethod,
-    controller: bool,
+    registration: Option<Registration>,
     next_stream: u32,
     decoders: Vec<i32>,
     policy: Adaptive,
@@ -180,6 +180,10 @@ impl<P: HostPlatform> fmt::Debug for HostSession<P> {
 }
 
 impl<P: HostPlatform> HostSession<P> {
+    /// Local snapshot key while awaiting approval, opening, or active. Not a consent handle.
+    pub fn session_id(&self) -> Option<SessionId> {
+        self.registration.as_ref().map(|r| r.id)
+    }
     /// Negotiated desktop snapshot, only while active.
     pub fn ready(&self) -> Option<&SessionReady> {
         self.phase.ready()
@@ -402,6 +406,7 @@ impl<P: HostPlatform> HostSession<P> {
     }
 
     fn busy(&mut self) -> Result<(), Error> {
+        self.registration = None;
         self.phase = Phase::Idle(self.link.now);
         self.link.send(proto::SessionBusy {
             takeover_available: false,
@@ -434,20 +439,20 @@ impl<P: HostPlatform> HostSession<P> {
             .consent
             .as_ref()
             .map_or_else(ConsentMode::default, |p| p.decide(&request));
-        if mode == ConsentMode::Deny {
-            return self.finish(Code::ApprovalDenied, true);
-        }
-        if !request.session.read_only {
-            match self.host.gate.control.load(Ordering::Acquire) {
-                FENCED => return Err(Error::Cleanup),
-                TAKEN => return self.busy(),
-                _ => (),
-            }
-        }
         match mode {
             ConsentMode::Ask(timeout)
                 if (Duration::from_millis(1)..=Duration::from_secs(300)).contains(&timeout) =>
             {
+                self.registration = match self.host.context.register(
+                    Direction::Incoming,
+                    &request.identity,
+                    request.access(),
+                    DesktopPhase::AwaitingConsent,
+                ) {
+                    Ok(registration) => Some(registration),
+                    Err(Error::DesktopBusy) => return self.busy(),
+                    Err(e) => return Err(e),
+                };
                 self.phase = Phase::Approving {
                     request,
                     expires: self.link.now.saturating_add(timeout),
@@ -487,17 +492,25 @@ impl<P: HostPlatform> HostSession<P> {
         let scope = endpoint::scope(self.capabilities() & mask, &request);
         request.capabilities = Some(scope);
         request.audio &= scope & Capability::Audio.mask() != 0;
-        if !request.read_only {
-            match self.host.gate.control.compare_exchange(
-                FREE,
-                TAKEN,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => self.controller = true,
-                Err(FENCED) => return Err(Error::Cleanup),
-                Err(_) => return self.busy(),
-            }
+        let access = Access::for_request(request.read_only);
+        let admission = if let Some(registration) = &self.registration {
+            registration.reserve(access)
+        } else {
+            let peer = self.peer.as_ref().ok_or(Error::Denied)?;
+            self.host
+                .context
+                .register(
+                    Direction::Incoming,
+                    peer.identity(),
+                    access,
+                    DesktopPhase::Opening,
+                )
+                .map(|registration| self.registration = Some(registration))
+        };
+        match admission {
+            Ok(()) => (),
+            Err(Error::DesktopBusy) => return self.busy(),
+            Err(e) => return Err(e),
         }
         self.phase = Phase::Opening {
             request,
@@ -537,15 +550,7 @@ impl<P: HostPlatform> HostSession<P> {
                 if !ready.read_only && self.platform.input().is_none() {
                     return Err(Error::Denied);
                 }
-                #[allow(deprecated)] // AtomicU64::try_update is newer than the MSRV.
-                let epoch = self
-                    .host
-                    .gate
-                    .epoch
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-                    .map_err(|_| Error::Protocol("desktop epoch exhausted"))?
-                    + 1;
-                ready.desktop_epoch = epoch;
+                ready.desktop_epoch = self.host.context.epoch()?;
                 let local = self.host.limits;
                 ready.frame_window = validation::budget(
                     request.max_in_flight,
@@ -568,13 +573,12 @@ impl<P: HostPlatform> HostSession<P> {
                 self.audio = request.audio;
                 self.link.send(ready.clone())?;
                 self.link.features = Some(ready.capabilities);
-                if ready.read_only && self.controller {
-                    // A platform that returned view-only must not have mutated desktop state.
-                    self.controller = false;
-                    self.host.gate.control.store(FREE, Ordering::Release);
-                }
                 self.phase = Phase::Ready(ready);
                 self.check()?;
+                self.registration
+                    .as_ref()
+                    .ok_or(Error::NotReady)?
+                    .ready(self.phase.ready().ok_or(Error::NotReady)?);
                 Ok(())
             }
         }
@@ -608,7 +612,7 @@ impl<P: HostPlatform> HostSession<P> {
             let device = self.platform.input().ok_or(Error::Denied)?;
             if input.is_none() {
                 if device.release_all().is_err() {
-                    self.host.gate.control.store(FENCED, Ordering::Release);
+                    self.host.context.fence();
                     return Err(Error::Cleanup);
                 }
                 return Ok(());
@@ -743,8 +747,12 @@ impl<P: HostPlatform> Side for HostSession<P> {
     }
     fn cleanup(&mut self) -> Result<(), Error> {
         let previous = std::mem::replace(&mut self.phase, Phase::Closed);
+        let registration = self.registration.take();
         if !matches!(previous, Phase::Ready(_) | Phase::Opening { .. }) {
             return Ok(());
+        }
+        if let Some(r) = &registration {
+            r.closing();
         }
         let had_input = previous.ready().is_some_and(|r| !r.read_only);
         let released = !had_input
@@ -753,18 +761,10 @@ impl<P: HostPlatform> Side for HostSession<P> {
                 .input()
                 .is_some_and(|d| d.release_all().is_ok());
         let restored = self.platform.close().is_ok();
-        if self.controller {
-            self.controller = false;
-            let next = if released && restored { FREE } else { FENCED };
-            // A prior ReleaseAll failure can already have fenced this authority.
-            let _ = self.host.gate.control.compare_exchange(
-                TAKEN,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
-        }
         if released && restored {
+            if let Some(r) = registration {
+                r.released();
+            }
             Ok(())
         } else {
             Err(Error::Cleanup)

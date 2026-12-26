@@ -1,8 +1,8 @@
 //! Exercise both approval paths using a private in-process stream and a synthetic canvas.
 //! No network listener, system capture, input device, credential, or GUI is required.
 use rainremote::{
-    Access, Capture, CaptureRequest, Client, ClientStatus, ConsentDecision, ConsentMode,
-    ConsentRequest, Endpoint, Error, Frame, Host, HostPlatform, Opening, Peer,
+    Access, Capture, CaptureRequest, ClientStatus, ConsentDecision, ConsentMode, ConsentRequest,
+    Endpoint, Error, Frame, Host, HostPlatform, Opening, Peer,
     desktop::{JpegViewer, RgbImage},
     proto::{Capability, Codec, OpenSession, SessionReady, Size},
 };
@@ -73,11 +73,14 @@ fn main() -> Result<(), Error> {
             ConsentMode::default()
         }
     });
-    // Identity is known locally here. On a network bind Peer to verified transport
-    // identity, or use require_login / with_login on an authenticated encrypted channel.
+    // Two different simulated surfaces. Reuse each authority across all its connections.
+    let viewer_desktop = Host::new();
+    // Identity is known locally here. On a network bind both identities to the verified
+    // channel or use require_login / client_with_login on a server-authenticated channel.
     for name in ["local-reviewer", "local-wall-display"] {
         let mut session = authority.accept(Peer::new(name, Access::View)?, Canvas);
-        let mut client = Client::new(
+        let mut client = viewer_desktop.context().client(
+            "local-canvas",
             JpegViewer::new(|rgb| {
                 println!("presented {}×{}", rgb.width(), rgb.height());
                 Ok(())
@@ -109,10 +112,16 @@ fn main() -> Result<(), Error> {
             println!("pre-approved view-only display");
         }
         assert!(client.ready().is_some_and(|r| r.read_only));
+        let local = viewer_desktop.context().snapshot();
+        assert_eq!(local.sessions[0].identity.as_ref(), "local-canvas");
+        assert_eq!(local.controlling().next(), None);
+        assert_eq!(authority.context().snapshot().controlled_by(), None);
         assert!(session.capture(0)?);
         exchange(&mut session, &mut client)?;
         client.close()?;
         exchange(&mut client, &mut session)?;
+        assert!(authority.context().snapshot().sessions.is_empty());
+        assert!(viewer_desktop.context().snapshot().sessions.is_empty());
     }
     Ok(())
 }

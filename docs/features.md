@@ -67,11 +67,11 @@ fn after_tick<F: Fn() -> bool>(s: &mut Session<F>) -> Result<(), Error> {
 ```rust
 # #[cfg(all(feature="h264",feature="hwdecode",any(target_os="linux",target_os="windows",target_os="macos")))]
 # mod viewer {
-use rainremote::{Client, Error, desktop::{DecodePolicy, GstViewer, RgbImage},
+use rainremote::{Client, Error, Host, desktop::{DecodePolicy, GstViewer, RgbImage},
     proto::{Codec, OpenSession}};
 use std::io;
 
-fn connect<F: FnMut(RgbImage) -> io::Result<()>>(display: F)
+fn connect<F: FnMut(RgbImage) -> io::Result<()>>(local: &Host, verified_target: &str, display: F)
     -> Result<Client<GstViewer<F>>, Error> {
     let order = [Codec::H264, Codec::Jpeg];
     let viewer = GstViewer::new(&order, DecodePolicy::PreferHardware, display)?;
@@ -83,7 +83,7 @@ fn connect<F: FnMut(RgbImage) -> io::Result<()>>(display: F)
         max_bitrate_bps: 20_000_000,
         ..Default::default()
     };
-    Client::new(viewer, request)
+    local.context().client(verified_target, viewer, request)
 }
 # }
 ```

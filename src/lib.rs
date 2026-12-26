@@ -1,7 +1,9 @@
 //! Embeddable RRP v1 remote desktop sessions. See the [protocol](https://github.com/lib-x/rainremote/blob/main/docs/protocol.md).
 //!
 //! Share a [`Host`] across connections to one desktop. Bind [`Peer`] to an authenticated
-//! channel **before** accepting. Create a [`Client`] with the desired open request.
+//! channel **before** accepting. On a dual-role desktop create outbound viewers via
+//! [`Host::context`] and [`DesktopContext::client`] to prevent input and video loops.
+//! Inspect [`DesktopContext::snapshot`] for active controllers and pending relationships.
 //! Drive either through [`Endpoint`] (any runtime) or [`Connection`] (nonblocking I/O).
 //! Optional [`Authenticator`] login requires a server-authenticated encrypted transport.
 //! By default inspect [`HostSession::pending_consent`] and call [`HostSession::respond`]
@@ -25,6 +27,7 @@ mod adaptive;
 mod auth;
 mod client;
 mod consent;
+mod context;
 mod endpoint;
 mod error;
 mod host;
@@ -43,6 +46,9 @@ pub use adaptive::{Limits, Quality};
 pub use auth::{Authenticator, BearerToken, Credentials, FixedPassword};
 pub use client::{Client, ClientStatus};
 pub use consent::{ConsentDecision, ConsentId, ConsentMode, ConsentPolicy, ConsentRequest};
+pub use context::{
+    DesktopContext, DesktopPhase, DesktopSession, DesktopSnapshot, Direction, SessionId,
+};
 pub use endpoint::Endpoint;
 pub use error::Error;
 pub use host::{Host, HostSession};

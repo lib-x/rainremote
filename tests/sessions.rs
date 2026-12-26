@@ -65,6 +65,8 @@ struct Desktop {
     failed: bool,
     blocked: bool,
     pending: bool,
+    view_only: bool,
+    closing: Option<Box<dyn FnOnce() + Send>>,
     frames: Vec<CaptureRequest>,
     inputs: Vec<Packet>,
     events: Vec<Packet>,
@@ -108,6 +110,7 @@ impl HostPlatform for Desktop {
         }
         Ok(Opening::Ready(p::SessionReady {
             picture: Some(size()),
+            read_only: self.view_only,
             encoders: request().decoders,
             ..Default::default()
         }))
@@ -123,6 +126,9 @@ impl HostPlatform for Desktop {
         Ok(None)
     }
     fn close(&mut self) -> io::Result<()> {
+        if let Some(inspect) = self.closing.take() {
+            inspect();
+        }
         self.closed += 1;
         Ok(())
     }
@@ -133,6 +139,7 @@ struct Viewer {
     events: Vec<Packet>,
     outcome: Option<Presentation>,
     closed: bool,
+    closing: Option<Box<dyn FnOnce() + Send>>,
 }
 impl ClientPlatform for Viewer {
     fn capabilities(&self) -> u64 {
@@ -147,6 +154,9 @@ impl ClientPlatform for Viewer {
         Ok(())
     }
     fn close(&mut self) {
+        if let Some(inspect) = self.closing.take() {
+            inspect();
+        }
         self.closed = true;
     }
 }
@@ -1372,4 +1382,342 @@ fn local_revocation_cancels_platform_prompt_before_resume() {
     assert_eq!((h.platform().opened, h.platform().closed), (1, 1));
     assert!(matches!(h.resume(), Err(Error::NotReady)));
     assert!(pair(&host).1.ready().is_some());
+}
+
+fn outgoing(host: &Host, target: &str, read_only: bool) -> Result<Client<Viewer>, Error> {
+    host.context().client(
+        target,
+        Viewer::default(),
+        p::OpenSession {
+            read_only,
+            ..request()
+        },
+    )
+}
+fn incoming(host: &Host, source: &str) -> HostSession<Desktop> {
+    host.accept(
+        Peer::new(source, Access::Control).unwrap(),
+        Desktop::default(),
+    )
+}
+
+#[test]
+fn desktop_context_blocks_reverse_and_third_hop_even_for_viewers() {
+    let (a, b) = (direct(), direct());
+    let mut ab = outgoing(&a, "verified-B", false).unwrap();
+    let mut at_b = incoming(&b, "verified-A");
+    assert_eq!(a.context().snapshot().controlling().next(), None);
+    pump(&mut ab, &mut at_b);
+    let on_a = a.clone().context().snapshot();
+    let on_b = b.context().snapshot();
+    assert_eq!(on_a.controlling().collect::<Vec<_>>(), ["verified-B"]);
+    assert_eq!(on_a.controlled_by(), None);
+    assert_eq!(on_b.controlled_by(), Some("verified-A"));
+    assert_eq!(on_b.controlling().next(), None);
+    assert_eq!(on_a.sessions[0].direction, Direction::Outgoing);
+    assert_eq!(on_b.sessions[0].direction, Direction::Incoming);
+    assert_eq!(Some(on_a.sessions[0].id), ab.session_id());
+    assert_eq!(Some(on_b.sessions[0].id), at_b.session_id());
+    assert_eq!(
+        on_a.sessions[0].phase,
+        DesktopPhase::Ready {
+            desktop_epoch: ab.ready().unwrap().desktop_epoch
+        }
+    );
+    assert!(!format!("{on_a:?} {on_b:?}").contains("verified-"));
+    for target in ["verified-A", "unrelated-C"] {
+        for read_only in [true, false] {
+            assert!(matches!(
+                outgoing(&b.clone(), target, read_only),
+                Err(Error::DesktopBusy)
+            ));
+        }
+    }
+    for _ in 0..3 {
+        ab.send(key(ab.ready().unwrap().desktop_epoch)).unwrap();
+        pump(&mut ab, &mut at_b);
+    }
+    assert_eq!(at_b.platform().inputs.len(), 3);
+    // Even an independent/legacy client attempting the reverse direction is refused on A.
+    let mut at_a = incoming(&a, "verified-B");
+    let mut legacy = viewer();
+    pump(&mut legacy, &mut at_a);
+    assert!(legacy.busy());
+    legacy
+        .retry(p::OpenSession {
+            read_only: true,
+            ..request()
+        })
+        .unwrap();
+    pump(&mut legacy, &mut at_a);
+    assert!(legacy.busy());
+    assert_eq!(at_a.platform().opened, 0);
+    assert!(at_a.platform().inputs.is_empty());
+    at_b.revoke().unwrap();
+    assert_eq!(at_b.platform().released, 1);
+    pump(&mut at_b, &mut ab);
+    assert!(a.context().snapshot().sessions.is_empty());
+    assert!(b.context().snapshot().sessions.is_empty());
+    assert_eq!(ab.session_id(), None);
+    let mut ba = outgoing(&b, "verified-A", false).unwrap();
+    let mut back = incoming(&a, "verified-B");
+    pump(&mut ba, &mut back);
+    assert_eq!(a.context().snapshot().controlled_by(), Some("verified-B"));
+}
+
+#[test]
+fn desktop_context_simultaneous_dial_busy_retries_and_self_connect() {
+    let (a, b) = (direct(), direct());
+    let mut ab = outgoing(&a, "B", false).unwrap();
+    let mut ba = outgoing(&b, "A", false).unwrap();
+    let mut at_a = incoming(&a, "B");
+    let mut at_b = incoming(&b, "A");
+    // Both receive Open before either observes the other's Busy.
+    for _ in 0..2 {
+        transfer(&mut ab, &mut at_b).unwrap();
+        transfer(&mut ba, &mut at_a).unwrap();
+        transfer(&mut at_a, &mut ba).unwrap();
+        transfer(&mut at_b, &mut ab).unwrap();
+    }
+    assert!(ab.busy() && ba.busy());
+    assert_eq!(at_a.platform().opened + at_b.platform().opened, 0);
+    assert_eq!(b.context().snapshot().sessions[0].phase, DesktopPhase::Busy);
+    ab.retry(request()).unwrap();
+    pump(&mut ab, &mut at_b);
+    assert!(ab.ready().is_some());
+    assert!(matches!(ba.retry(request()), Err(Error::DesktopBusy)));
+    assert!(ba.busy() && ba.next_chunk().is_none());
+    ab.close().unwrap();
+    pump(&mut ab, &mut at_b);
+    ba.retry(p::OpenSession {
+        read_only: true,
+        ..request()
+    })
+    .unwrap();
+    pump(&mut ba, &mut at_a);
+    assert!(ba.ready().unwrap().read_only);
+    assert!(matches!(outgoing(&a, "B", true), Err(Error::DesktopBusy)));
+    let mut self_view = outgoing(&b, "another-alias-of-B", true).unwrap();
+    let mut self_host = incoming(&b, "B");
+    pump(&mut self_view, &mut self_host);
+    assert!(self_view.busy());
+    assert_eq!(self_host.platform().opened, 0);
+}
+
+#[test]
+fn desktop_context_approval_does_not_reserve_and_is_rechecked() {
+    let a = Host::new();
+    let (mut at_a, mut ba) = pair(&a);
+    let consent = at_a.pending_consent().unwrap().id.clone();
+    assert_eq!(
+        a.context().snapshot().sessions[0].phase,
+        DesktopPhase::AwaitingConsent
+    );
+    let outgoing = outgoing(&a, "C", true).unwrap();
+    assert_eq!(a.context().snapshot().sessions.len(), 2);
+    at_a.respond(&consent, ConsentDecision::Allow).unwrap();
+    pump(&mut at_a, &mut ba);
+    assert!(ba.busy());
+    assert_eq!(at_a.platform().opened, 0);
+    assert!(at_a.session_id().is_none());
+    drop(outgoing);
+    ba.retry(request()).unwrap();
+    pump(&mut ba, &mut at_a);
+    assert!(matches!(
+        at_a.respond(&consent, ConsentDecision::Allow),
+        Err(Error::StaleConsent)
+    ));
+    let fresh = at_a.pending_consent().unwrap().id.clone();
+    at_a.respond(&fresh, ConsentDecision::Deny).unwrap();
+    assert!(a.context().snapshot().sessions.is_empty());
+}
+
+#[test]
+fn desktop_context_effective_scope_parallel_targets_and_viewers() {
+    let (a, b, c, d) = (direct(), Host::new(), direct(), direct());
+    let mut ab = outgoing(&a, "B", false).unwrap();
+    let mut ac = outgoing(&a, "C", false).unwrap();
+    let mut ad = outgoing(&a, "D", false).unwrap();
+    let mut at_b = incoming(&b, "A");
+    let mut at_c = incoming(&c, "A");
+    let mut at_d = incoming(&d, "A");
+    pump(&mut ab, &mut at_b);
+    pump(&mut ac, &mut at_c);
+    pump(&mut ad, &mut at_d);
+    let grant = at_b.pending_consent().unwrap().id.clone();
+    at_b.respond(&grant, ConsentDecision::ViewOnly).unwrap();
+    pump(&mut at_b, &mut ab);
+    let state = a.context().snapshot();
+    assert_eq!(state.controlling().collect::<Vec<_>>(), ["C", "D"]);
+    assert_eq!(state.sessions[0].access, Access::View);
+    assert_eq!(b.context().snapshot().controlled_by(), None);
+    assert!(matches!(outgoing(&b, "A", true), Err(Error::DesktopBusy)));
+    let mut also_at_c = incoming(&c, "observer");
+    let mut also = Client::new(
+        Viewer::default(),
+        p::OpenSession {
+            read_only: true,
+            ..request()
+        },
+    )
+    .unwrap();
+    pump(&mut also, &mut also_at_c);
+    assert_eq!(c.context().snapshot().sessions.len(), 2);
+    assert_eq!(c.context().snapshot().controlled_by(), Some("A"));
+    ac.eof().unwrap();
+    ad.eof().unwrap();
+    assert!(pair(&a).1.busy()); // B is still visible on A.
+    drop(ab);
+    assert!(pair(&a).1.ready().is_some());
+}
+
+#[test]
+fn desktop_context_login_and_cleanup_fail_closed() {
+    let (a, b) = (direct(), direct());
+    assert!(matches!(
+        outgoing(&a, "untrusted\nname", false),
+        Err(Error::Denied)
+    ));
+    let token = b"in-memory-token-for-tests";
+    let auth = BearerToken::new(
+        token.to_vec(),
+        Peer::new("account-A", Access::Control).unwrap(),
+    )
+    .unwrap();
+    let mut at_b = b.require_login(
+        auth,
+        Desktop {
+            pending: true,
+            ..Default::default()
+        },
+    );
+    let mut ab = a
+        .context()
+        .client_with_login(
+            "server-B",
+            Viewer::default(),
+            request(),
+            Credentials::token(token.to_vec()).unwrap(),
+        )
+        .unwrap();
+    pump(&mut ab, &mut at_b);
+    let s = b.context().snapshot();
+    assert_eq!(s.controlled_by(), None);
+    assert_eq!(s.sessions[0].phase, DesktopPhase::Opening);
+    assert!(matches!(outgoing(&b, "A", false), Err(Error::DesktopBusy)));
+    at_b.resume().unwrap();
+    pump(&mut at_b, &mut ab);
+    assert_eq!(b.context().snapshot().controlled_by(), Some("account-A"));
+    assert_eq!(
+        a.context().snapshot().controlling().next(),
+        Some("server-B")
+    );
+    at_b.platform_mut().failed = true;
+    assert!(matches!(at_b.revoke(), Err(Error::Cleanup)));
+    pump(&mut at_b, &mut ab);
+    let s = b.context().snapshot();
+    assert!(s.fenced && s.sessions.is_empty());
+    assert!(matches!(outgoing(&b, "A", true), Err(Error::Cleanup)));
+    assert!(a.context().snapshot().sessions.is_empty());
+}
+
+#[test]
+fn desktop_context_heartbeats_cannot_renew_opening() {
+    let host = direct();
+    let mut client = outgoing(&host, "slow", true).unwrap();
+    while client.next_chunk().is_some() {}
+    client.receive(b"RRP1").unwrap();
+    client
+        .receive(&packet(p::ServerHello {
+            version: 1,
+            ..Default::default()
+        }))
+        .unwrap();
+    for i in 1..425 {
+        while client.next_chunk().is_some() {}
+        client.advance(Duration::from_secs(1)).unwrap();
+        client
+            .receive(&packet(p::Heartbeat {
+                time_us: i * 1_000_000,
+                ..Default::default()
+            }))
+            .unwrap();
+        client.receive(&packet(p::SessionState::default())).unwrap();
+    }
+    assert!(matches!(
+        client.advance(Duration::from_secs(1)),
+        Err(Error::Timeout)
+    ));
+    assert!(host.context().snapshot().sessions.is_empty());
+    assert!(pair(&host).1.ready().is_some());
+}
+
+#[test]
+fn desktop_context_concurrent_directions_cannot_both_win() {
+    use std::sync::Barrier;
+    for _ in 0..32 {
+        let host = direct();
+        let start = Arc::new(Barrier::new(2));
+        let local = host.clone();
+        let sync = start.clone();
+        let out = std::thread::spawn(move || {
+            sync.wait();
+            outgoing(&local, "B", true)
+        });
+        start.wait();
+        let (at_a, client) = pair(&host);
+        let outgoing = out.join().unwrap();
+        assert_eq!(host.context().snapshot().sessions.len(), 1);
+        assert_eq!(outgoing.is_ok(), client.busy());
+        assert_eq!(at_a.platform().opened, usize::from(outgoing.is_err()));
+        assert!(matches!(outgoing, Ok(_) | Err(Error::DesktopBusy)));
+    }
+}
+
+#[test]
+fn desktop_context_holds_direction_across_reentrant_cleanup() {
+    let (a, b) = (direct(), direct());
+    let mut ab = outgoing(&a, "B", false).unwrap();
+    let mut at_b = incoming(&b, "A");
+    pump(&mut ab, &mut at_b);
+    let host = b.clone();
+    at_b.platform_mut().closing = Some(Box::new(move || {
+        let state = host.context().snapshot();
+        assert_eq!(state.sessions[0].phase, DesktopPhase::Closing);
+        assert_eq!(state.controlled_by(), None);
+        assert!(pair(&host).1.busy());
+        assert!(matches!(
+            outgoing(&host, "C", true),
+            Err(Error::DesktopBusy)
+        ));
+    }));
+    let host = a.clone();
+    ab.platform_mut().closing = Some(Box::new(move || {
+        let state = host.context().snapshot();
+        assert_eq!(state.sessions[0].phase, DesktopPhase::Closing);
+        assert_eq!(state.controlling().next(), None);
+        assert!(pair(&host).1.busy());
+    }));
+    at_b.close().unwrap();
+    pump(&mut at_b, &mut ab);
+    assert_eq!(at_b.platform().released, 1);
+    assert!(ab.platform().closed);
+    assert!(outgoing(&b, "A", false).is_ok());
+    assert!(pair(&a).1.ready().is_some());
+}
+
+#[test]
+fn desktop_context_platform_downgrade_only_releases_control() {
+    let (a, b) = (direct(), direct());
+    let mut ab = outgoing(&a, "B", false).unwrap();
+    let mut at_b = incoming(&b, "A");
+    at_b.platform_mut().view_only = true;
+    pump(&mut ab, &mut at_b);
+    assert_eq!(b.context().snapshot().sessions[0].access, Access::View);
+    assert_eq!(a.context().snapshot().sessions[0].access, Access::View);
+    assert!(pair(&b).1.ready().is_some());
+    assert!(matches!(outgoing(&b, "C", true), Err(Error::DesktopBusy)));
+    at_b.close().unwrap();
+    assert_eq!(at_b.platform().released, 0);
+    assert!(outgoing(&b, "C", true).is_ok());
 }

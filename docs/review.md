@@ -21,14 +21,16 @@ if self.pending_consent().is_none_or(|r| r.id != *id) {
 
 ### 2. 同时允许与旧控制者释放失败（`src/host.rs:491,742`）
 
-**规则**：DDIA 第 8–10 章，检查后再写不具备互斥性，超时不能证明旧写者停止。**失败时序**：A、B 都看见空闲 → 先后点允许 → 若只看弹窗前状态，两边都能注入；若直接交接，A 的延迟抬键又会干扰 B。**修复**：批准后再 CAS 竞争，忙则丢弃批准；恢复成功才放行，不能确认就隔离。
+**规则**：DDIA 第 8–10 章，检查后再写不具备互斥性，超时不能证明旧写者停止。**失败时序**：A、B 都看见空闲 → 先后点允许 → 若只看弹窗前状态，两边都能注入；若直接交接，A 的延迟抬键又会干扰 B。**修复**：批准后原子竞争，忙则丢弃批准；恢复成功才放行，不能确认就隔离。0.1.1 起控制权和方向在同一把锁下更新，不能再分别判断。
 
 ```rust
-self.host.gate.control.compare_exchange(FREE, TAKEN, Ordering::AcqRel, Ordering::Acquire);
-let next = if released && restored { FREE } else { FENCED };
+state.check(session.direction, access)?;
+let session = state.sessions.get_mut(&self.id).ok_or(Error::Closed)?;
+session.access = access;
+session.phase = DesktopPhase::Opening;
 ```
 
-回归：`tests/sessions.rs:223,239,954`。只有一个赢家，失败一方必须重新审批；清理失败对所有 Host 克隆生效。多进程须在设备处另设仲裁，进程内 CAS 不能替代。
+回归：`concurrent_acquisition_has_one_winner`、`race_after_user_approval_requires_a_fresh_decision`、`failed_release_fences_all_clones`。只有一个赢家，失败一方必须重新审批；清理失败对所有 Host 克隆生效。多进程须在设备处另设仲裁，进程内互斥不能替代。
 
 ### 3. 把「排队」当作「对端完成」（`src/transfer.rs:276`、`src/video.rs:24,62`）
 
@@ -131,3 +133,11 @@ Ok(Presentation::Presented(now.elapsed()))
 ```
 
 **回归**：`strict_hardware_policy_never_offers_software`、`real_media_failed_gpu_waits_for_keyframe_and_display_errors_are_final`、`rgb_rejects_wrong_dimensions_and_corrupt_buffers`、`native_codec_switch_preserves_negotiated_scope`。模拟设备故障只验恢复语义；真实驱动运行 `hardware_only_h264_on_device`，另测吞吐和尾延迟。未验收的环境保持 `Software` 或关闭该适配器。
+
+### 10. Must fix：双角色桌面不能同时向外展示和向内采集（`src/context.rs`，`src/host.rs`，`src/client.rs`）
+
+**证据与影响**：DDIA 第 8、9、14 章。原来的控制槽只限制入站。两个模拟桌面分别建立独立 Client，应用模拟三轮双向按键，两个输入端各收到三次。SDK 本身不会递归发送，但应用若把注入事件再当真人输入，两端就会不断回送；只读也可能相互捕获画面。仅比较 IP、账号或转发一份自报的路径既不能覆盖并发互拨、别名和旧客户端，又泄露设备关系。
+
+**修复**：以本地共享的 `DesktopContext` 为唯一准入点，检查方向和登记会话在一次临界区完成。等待人答复时不占用，批准或 `retry` 必须重新竞争；平台回调和媒体处理不持锁。清理开始即从控制者列表移除，但保留排他资格直至清理确认。`Busy` 不阻止本地用户改换方向，活跃心跳也不能无限延长未完成的 Open。`snapshot` 不作授权依据。选择牺牲同桌面跳板能力，不依赖网络上的全局拓扑一致性，不改变 v1 描述符。
+
+**回归**：`cargo test --locked --test sessions desktop_context`。同时互拨先都收到 Busy，显式重试后仅一个方向能进入；跨线程竞争、反向只读、同机回连、第三跳、旧客户端、延迟审批、OS 降权、token 身份、心跳拖延、清理回调重入与失败隔离分别验证。检查是否真的调用了平台、是否收到输入和是否释放，而非只检查 UI 文案。部署时还需核对所有出站入口均已绑定，并在 OS 侧过滤注入事件。出现双向有效会话时立即停转发、撤权、核实按键和渲染队列；不要新建 Host 绕过隔离。见[边界和恢复](protocol.md#双角色桌面与回环)。

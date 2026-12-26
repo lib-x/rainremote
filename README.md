@@ -17,7 +17,7 @@ cargo add rainremote@0.1.1 --features desktop,wayland,video,hwdecode # 桌面全
 
 ## 1. 创建两端
 
-同一桌面只创建一个 `Host`，连接间共享其克隆。**每条连接新建** `HostSession` 和 `Client`。下例的 `verified_id` 必须来自已经验明对端身份的安全通道，而不是用户在客户端填的名字。预授权只针对指定身份和范围。
+同一桌面只创建一个 `Host`，连接间共享其克隆。**每条连接新建** `HostSession` 和 `Client`。在能同时充当两种角色的应用中，一律用**本机**的 `host.context()` 创建出站 Client。`verified_id` 是已认证的操作者，`verified_target` 是安全通道已验证的目标，不是用户填的名字。预授权只针对指定身份和范围。
 
 ```rust
 use rainremote::{Access, Client, ClientPlatform, ConsentMode, ConsentRequest,
@@ -45,8 +45,9 @@ fn accept<P: HostPlatform>(host: &Host, verified_id: &str, os: P) -> Result<Host
     Ok(host.accept(peer, os))
 }
 
-fn connect<V: ClientPlatform>(viewer: V, read_only: bool) -> Result<Client<V>, Error> {
-    Client::new(viewer, OpenSession {
+fn connect<V: ClientPlatform>(local: &Host, verified_target: &str, viewer: V, read_only: bool)
+    -> Result<Client<V>, Error> {
+    local.context().client(verified_target, viewer, OpenSession {
         read_only,
         decoders: vec![Codec::Jpeg.into()],
         capabilities: Some(Capability::Adaptive.mask()),
@@ -57,9 +58,24 @@ fn connect<V: ClientPlatform>(viewer: V, read_only: bool) -> Result<Client<V>, E
 
 `Host::new()` 不指定策略时，**所有会话（包括只读）默认逐次确认 30 秒**。无人值守控制的做法是给一台已注册设备签发短期 `Access::Control`，在 `ConsentPolicy` 中核验其身份、目标和能力后返回 `Unattended`。这只跳过本地应用弹窗，不跳过认证、正在使用的控制权或操作系统授权。需要追踪具体操作者时不要共用同一密码或设备标识。
 
+### 我在控制谁，谁在控制我？
+
+```rust
+# use rainremote::Host;
+# fn refresh(local: &Host) {
+let now = local.context().snapshot();
+let controlling: Vec<&str> = now.controlling().collect(); // 所有已取得控制权的目标
+let controlled_by: Option<&str> = now.controlled_by();    // 已获准操作本机的主体
+// now.sessions 还有只读、待审批、连接中、Busy 和释放中的关系；用 session_id() 关联本地端点。
+# }
+```
+
+- A 可同时连接 B 和 C；B 可同时接受一个控制者和多个观看者。**B 被控或被观看时不能再连接 A 或 C**，反向只读也会形成画面回环。本地发起冲突返回 `Error::DesktopBusy`，来访者只收到 `ClientStatus::Busy`，不透露其他身份。先结束当前方向，确认清理后再显式重试。清理失败必须人工核实。
+- 刷新快照只为展示，不要先查后自行放行。防环在 SDK 准入时原子执行，无需 feature。纯查看程序可继续用 `Client::new` / `Client::with_login`，**未绑定的 Client、不共享 Host 的进程或其他远程软件不在保护范围**。详见[双角色桌面契约](docs/protocol.md#双角色桌面与回环)。
+
 ## 2. Token、固定密码或自定义认证
 
-不能直接使用外部身份时，改用 `require_login` / `with_login`。必须先建立**验证过服务端身份的加密连接**，禁用 0-RTT、明文回退和消息日志。中继若能解密流量就能得到凭据。`Login` 传递应用凭据，不是操作系统密码。每条连接只允许一次尝试。
+不能直接使用外部身份时，改用 `require_login` / `client_with_login`。必须先建立**验证过服务端身份的加密连接**，禁用 0-RTT、明文回退和消息日志。中继若能解密流量就能得到凭据。`Login` 传递应用凭据，不是操作系统密码。每条连接只允许一次尝试。
 
 ```rust
 use rainremote::{Access, BearerToken, Client, ClientPlatform, Credentials, Error,
@@ -69,15 +85,15 @@ fn token_host<P: HostPlatform>(host: &Host, os: P, token: Vec<u8>) -> Result<Hos
     let auth = BearerToken::new(token, Peer::new("support", Access::Control)?)?;
     Ok(host.require_login(auth, os))
 }
-fn token_client<V: ClientPlatform>(viewer: V, req: OpenSession, token: Vec<u8>) -> Result<Client<V>, Error> {
-    Client::with_login(viewer, req, Credentials::token(token)?)
+fn token_client<V: ClientPlatform>(local: &Host, target: &str, viewer: V, req: OpenSession, token: Vec<u8>) -> Result<Client<V>, Error> {
+    local.context().client_with_login(target, viewer, req, Credentials::token(token)?)
 }
 fn password_host<P: HostPlatform>(host: &Host, os: P, phc: String) -> Result<HostSession<P>, Error> {
     let auth = FixedPassword::from_phc(phc, Peer::new("support", Access::Control)?)?;
     Ok(host.require_login(auth, os))
 }
-fn password_client<V: ClientPlatform>(viewer: V, req: OpenSession, secret: Vec<u8>) -> Result<Client<V>, Error> {
-    Client::with_login(viewer, req, Credentials::password("", secret)?)
+fn password_client<V: ClientPlatform>(local: &Host, target: &str, viewer: V, req: OpenSession, secret: Vec<u8>) -> Result<Client<V>, Error> {
+    local.context().client_with_login(target, viewer, req, Credentials::password("", secret)?)
 }
 ```
 

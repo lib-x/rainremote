@@ -3,6 +3,15 @@ use crate::{
     proto::{self, Capability as C, Codec, DesktopMode, Strategy, TouchPhase},
 };
 
+pub(crate) fn identity(identity: &str) -> Result<(), Error> {
+    if identity.len() > 1024 || identity.trim().is_empty() || identity.chars().any(char::is_control)
+    {
+        Err(Error::Denied)
+    } else {
+        Ok(())
+    }
+}
+
 pub(crate) fn budget(request: u32, local: u32) -> u32 {
     if request == 0 {
         local

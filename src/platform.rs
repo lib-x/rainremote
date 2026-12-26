@@ -12,6 +12,11 @@ pub enum Access {
     /// May request the exclusive input lease.
     Control,
 }
+impl Access {
+    pub(crate) fn for_request(read_only: bool) -> Self {
+        if read_only { Self::View } else { Self::Control }
+    }
+}
 
 /// A verified principal and its local policy. Never constructed from peer Hello data.
 #[derive(Clone, PartialEq, Eq)]
@@ -37,12 +42,7 @@ impl Peer {
     /// Rejects empty, oversized and control-character-containing identifiers.
     pub fn new(identity: impl Into<String>, access: Access) -> Result<Self, crate::Error> {
         let identity = identity.into();
-        if identity.trim().is_empty()
-            || identity.len() > 1024
-            || identity.chars().any(char::is_control)
-        {
-            return Err(crate::Error::Denied);
-        }
+        crate::validation::identity(&identity)?;
         Ok(Self {
             identity,
             access,
@@ -173,7 +173,7 @@ pub trait HostPlatform: Capture {
     /// Also called on cancellation during open. Must not panic or wait for network I/O.
     ///
     /// # Errors
-    /// Any cleanup failure on a controller prevents further control on the same host.
+    /// Any cleanup failure fences new sessions on the same desktop context.
     fn close(&mut self) -> io::Result<()> {
         Ok(())
     }
@@ -211,5 +211,7 @@ pub trait ClientPlatform {
         Ok(())
     }
     /// Discard unfinished transfers and viewer state on any normal or abnormal close.
+    /// Stop forwarding input and invalidate queued presentation work before returning:
+    /// the same surface may be captured immediately afterwards. Do not panic or block on I/O.
     fn close(&mut self) {}
 }

@@ -26,6 +26,9 @@ pub enum Error {
     /// The local identity is not authorized for the requested operation.
     #[error("permission denied")]
     Denied,
+    /// Local desktop is in use in the opposite direction or already has a controller.
+    #[error("local desktop is busy")]
+    DesktopBusy,
     /// A local prompt has been consumed, cancelled or belongs to another session.
     #[error("no matching live prompt")]
     StaleConsent,
@@ -50,7 +53,7 @@ pub enum Error {
     /// The platform could not complete the operation.
     #[error("platform operation failed: {0}")]
     Platform(#[from] io::Error),
-    /// Desktop cleanup failed and the host refuses new controllers.
+    /// Desktop cleanup failed and the shared context refuses new admissions.
     #[error("desktop cleanup failed; control disabled")]
     Cleanup,
 }
@@ -66,7 +69,9 @@ impl Error {
             Self::ApprovalTimeout => Code::ApprovalTimeout,
             Self::Timeout => Code::Timeout,
             Self::Cleanup => Code::InputReleaseFailed,
-            Self::Platform(_) | Self::Transport(_) | Self::Backpressure => Code::Unavailable,
+            Self::Platform(_) | Self::Transport(_) | Self::Backpressure | Self::DesktopBusy => {
+                Code::Unavailable
+            }
             _ => Code::Protocol,
         }
     }
