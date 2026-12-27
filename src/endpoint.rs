@@ -3,7 +3,18 @@ use crate::{
     proto::{self, Capability, Code},
     wire::{Decoder, Outbox, SentFrame},
 };
-use std::time::Duration;
+use std::{collections::VecDeque, time::Duration};
+
+/// Link diagnostics. Not proof of authentication or permission to control.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HeartbeatHealth {
+    /// Both sides agreed to check progress in both directions.
+    pub negotiated: bool,
+    /// Latest positive, delay-adjusted round trip, if available.
+    pub rtt: Option<Duration>,
+}
+
+const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A single ordered duplex connection. No hidden I/O, clocks, tasks or threads.
 ///
@@ -36,6 +47,10 @@ pub trait Endpoint {
     fn closed(&self) -> Option<Code>;
     /// Negotiated features, or zero before Hello.
     fn capabilities(&self) -> u64;
+    /// Heartbeat diagnostics, independent of desktop permissions.
+    fn heartbeat_health(&self) -> HeartbeatHealth {
+        HeartbeatHealth::default()
+    }
 }
 
 impl Capability {
@@ -111,12 +126,18 @@ pub(crate) struct Link {
     last_heartbeat: Duration,
     sent_heartbeat: Duration,
     peer_stamp: i64,
+    health: HeartbeatHealth,
+    // At most one per second; tick expires the oldest before a sixth probe.
+    probes: VecDeque<Duration>,
+    confirmed: i64,
     pub closed: Option<Code>,
 }
 
 impl Link {
     pub fn negotiate(&mut self, features: u64) {
-        self.features = Some(features);
+        let echo = Capability::HeartbeatEcho.mask();
+        self.health.negotiated = features & echo != 0;
+        self.features = Some(features & !echo);
         self.last_heartbeat = self.now;
         self.sent_heartbeat = self.now;
     }
@@ -134,13 +155,21 @@ impl Link {
 
     fn tick(&mut self, elapsed: Duration) -> Result<(), Error> {
         self.now = self.now.saturating_add(elapsed);
-        if self.now.saturating_sub(self.last_heartbeat) >= Duration::from_secs(5) {
+        if self.now.saturating_sub(self.last_heartbeat) >= HEARTBEAT_TIMEOUT
+            || self
+                .probes
+                .front()
+                .is_some_and(|sent| self.now.saturating_sub(*sent) >= HEARTBEAT_TIMEOUT)
+        {
             return Err(Error::Timeout);
         }
         if self.features.is_some()
             && self.now.saturating_sub(self.sent_heartbeat) >= Duration::from_secs(1)
         {
             self.sent_heartbeat = self.now;
+            if self.health.negotiated {
+                self.probes.push_back(self.now);
+            }
             self.send(proto::Heartbeat {
                 time_us: micros(self.now),
                 echo_us: self.peer_stamp,
@@ -165,10 +194,32 @@ impl Link {
         }
         self.last_heartbeat = self.now;
         self.peer_stamp = beat.time_us;
+        if self.health.negotiated {
+            if beat.echo_us == 0 && beat.held_us != 0 {
+                return Err(Error::Protocol("unmatched heartbeat delay"));
+            }
+            if beat.echo_us == self.confirmed {
+                return Ok(None);
+            }
+            let Some(index) = self
+                .probes
+                .iter()
+                .position(|sent| micros(*sent) == beat.echo_us)
+            else {
+                return Err(Error::Protocol("unknown heartbeat echo"));
+            };
+            self.probes.drain(..=index);
+            self.confirmed = beat.echo_us;
+        }
         let rtt = micros(self.now)
             .saturating_sub(beat.echo_us)
             .saturating_sub(beat.held_us);
-        Ok((beat.echo_us != 0 && rtt > 0).then(|| Duration::from_micros(rtt as u64)))
+        if beat.echo_us == 0 || rtt <= 0 {
+            return Ok(None);
+        }
+        let sample = Duration::from_micros(rtt as u64);
+        self.health.rtt = Some(sample);
+        Ok(Some(sample))
     }
 }
 
@@ -288,6 +339,9 @@ impl<T: Side> Endpoint for T {
     }
     fn closed(&self) -> Option<Code> {
         self.link().closed
+    }
+    fn heartbeat_health(&self) -> HeartbeatHealth {
+        self.link().health
     }
     fn capabilities(&self) -> u64 {
         self.link().features.unwrap_or_default()

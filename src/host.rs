@@ -392,7 +392,8 @@ impl<P: HostPlatform> HostSession<P> {
         let peer = self.peer.as_ref().ok_or(Error::Denied)?;
         let features =
             endpoint::supported(self.platform.capabilities() & peer.allowed & hello.capabilities)
-                & hello.capabilities;
+                & hello.capabilities
+                | (peer.allowed & hello.capabilities & Capability::HeartbeatEcho.mask());
         self.link.negotiate(features);
         self.method = hello.login_method();
         self.phase = Phase::Idle(self.link.now);

@@ -9,7 +9,7 @@
 //! By default inspect [`HostSession::pending_consent`] and call [`HostSession::respond`]
 //! for each open, or install an explicit local policy with [`Host::with_consent`].
 //! Discovery, encryption and OS consent remain the application’s responsibility.
-//! See [features and plugin requirements](https://github.com/lib-x/rainremote/blob/v0.1.1/docs/features.md)
+//! See [features and plugin requirements](https://github.com/lib-x/rainremote/blob/v0.2.0/docs/features.md)
 //! for optional X11, Windows, macOS, Wayland, video and hardware decoding adapters.
 //!
 //! ```
@@ -49,7 +49,7 @@ pub use consent::{ConsentDecision, ConsentId, ConsentMode, ConsentPolicy, Consen
 pub use context::{
     DesktopContext, DesktopPhase, DesktopSession, DesktopSnapshot, Direction, SessionId,
 };
-pub use endpoint::Endpoint;
+pub use endpoint::{Endpoint, HeartbeatHealth};
 pub use error::Error;
 pub use host::{Host, HostSession};
 pub use packet::Packet;

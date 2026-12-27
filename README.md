@@ -1,16 +1,16 @@
 # rainremote
 
-[Rust API](https://docs.rs/rainremote) · [crate](https://crates.io/crates/rainremote) · [RRP v1 规范](proto/rainremote/v1/rainremote.proto) · [接入契约](docs/protocol.md) · [平台、编码与硬解](https://github.com/lib-x/rainremote/blob/v0.1.1/docs/features.md) · [设计审查](docs/review.md) · [迁移说明](PORTING.md)
+[Rust API](https://docs.rs/rainremote) · [crate](https://crates.io/crates/rainremote) · [RRP v1 规范](proto/rainremote/v1/rainremote.proto) · [接入契约](docs/protocol.md) · [平台、编码与硬解](https://github.com/lib-x/rainremote/blob/v0.2.0/docs/features.md) · [设计审查](docs/review.md) · [迁移说明](PORTING.md)
 
 可嵌入 Rust 程序的远程桌面 Host / Client SDK。应用提供安全连接、身份来源、UI 和平台实现；SDK 负责握手、授权状态机、控制互斥、输入校验、分帧、背压和视频自适应。不启动监听服务、不接管运行时，不与 RustDesk 线级互通。
 
 ```sh
 # 选一组。默认不链接桌面或 GStreamer。
-cargo add rainremote@0.1.1                               # 协议、会话和认证
-cargo add rainremote@0.1.1 --features desktop            # X11 / Windows / macOS + JPEG
-cargo add rainremote@0.1.1 --features wayland,h264       # Linux Portal + H.264 / JPEG
-cargo add rainremote@0.1.1 --features h264,hwdecode      # 可硬解的查看端，无需采集后端
-cargo add rainremote@0.1.1 --features desktop,wayland,video,hwdecode # 桌面全选
+cargo add rainremote@0.2.0                               # 协议、会话和认证
+cargo add rainremote@0.2.0 --features desktop            # X11 / Windows / macOS + JPEG
+cargo add rainremote@0.2.0 --features wayland,h264       # Linux Portal + H.264 / JPEG
+cargo add rainremote@0.2.0 --features h264,hwdecode      # 可硬解的查看端，无需采集后端
+cargo add rainremote@0.2.0 --features desktop,wayland,video,hwdecode # 桌面全选
 ```
 
 在源码仓库执行 `cargo run --locked --features jpeg --example consent`。它用同一份 Host 策略，分别走一次本地确认和一次预授权直连，完成 JPEG 编解码与呈现回执。只使用进程内画布，不接触实际桌面。见 [examples/consent.rs](examples/consent.rs)。
@@ -160,3 +160,7 @@ cargo test --locked --all-features
 ```
 
 不要整体运行 `--ignored`：X11 测试只在**全新隔离的 Xvfb** 运行，Portal 测试用专用脚本。上线前按[审查中的放行条件](docs/review.md)验证实际部署环境。
+
+### 0.1.x → 0.2.0
+
+RRP v1 消息和分帧不变。`Capability` 新增 `HeartbeatEcho`，穷举 `match` 需要处理新项。希望及时识别单向阻塞时，查看端在首次 `OpenSession.capabilities` 的**原有掩码**加上 `Capability::HeartbeatEcho.mask()`，提供端在 `Peer::with_capabilities` 的**原有授权**加同一位；不要为此放宽其他权限。双方 Hello 协商成功后，最老探针满 5 秒未确认即超时并清理。`Endpoint::heartbeat_health()` 返回协商状态和最近的有效 RTT，不代表已获控制权。任一方不支持或不选择时保留兼容行为；详见[心跳扩展](docs/protocol.md)。

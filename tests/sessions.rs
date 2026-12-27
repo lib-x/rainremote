@@ -1721,3 +1721,89 @@ fn desktop_context_platform_downgrade_only_releases_control() {
     assert_eq!(at_b.platform().released, 0);
     assert!(outgoing(&b, "C", true).is_ok());
 }
+
+fn echo_pair(client: bool, host: bool) -> (HostSession<Desktop>, Client<Viewer>) {
+    let echo = 1 << 21;
+    let mut r = request();
+    r.capabilities = Some(if client { echo } else { 0 });
+    let mut c = Client::new(Viewer::default(), r).unwrap();
+    let mut h = direct().accept(
+        peer().with_capabilities(if host { echo } else { 0 }),
+        Desktop::default(),
+    );
+    pump(&mut c, &mut h);
+    (h, c)
+}
+
+#[test]
+fn heartbeat_one_way_stall_cleans_up_control_only_when_negotiated() {
+    for (client, host) in [(true, true), (true, false), (false, true), (false, false)] {
+        let (mut h, mut c) = echo_pair(client, host);
+        for _ in 0..15 {
+            c.advance(MS * 1000).unwrap();
+            h.advance(MS * 1000).unwrap();
+            pump(&mut h, &mut c);
+        }
+        // Returning packets stop flowing. The inbound direction stays healthy.
+        for sec in 16..=20 {
+            h.advance(MS * 1000).unwrap();
+            h.receive(&packet(p::Heartbeat {
+                time_us: sec * 1_000_000,
+                echo_us: 15_000_000,
+                held_us: 0,
+            }))
+            .unwrap();
+        }
+        h.advance(MS * 999).unwrap();
+        let result = h.advance(MS);
+        if client && host {
+            assert!(matches!(result, Err(Error::Timeout)));
+            assert_eq!(h.closed(), Some(Code::Timeout));
+            assert_eq!(h.platform().released, 1);
+        } else {
+            result.unwrap();
+            assert_eq!(h.platform().released, 0);
+        }
+    }
+}
+
+#[test]
+fn heartbeat_echo_is_not_a_permission_and_only_new_acks_measure_rtt() {
+    assert_eq!(Cap::HeartbeatEcho.mask(), 1 << 21);
+    for (client, host) in [(true, true), (true, false), (false, true), (false, false)] {
+        let (h, c) = echo_pair(client, host);
+        for side in [&h as &dyn Endpoint, &c] {
+            assert_eq!(side.heartbeat_health().negotiated, client && host);
+            assert_eq!(side.capabilities() & Cap::HeartbeatEcho.mask(), 0);
+        }
+    }
+    for (echo_us, held_us) in [(0, 1), (999_999, 0), (2_000_001, 0), (1_000_000, 0)] {
+        let (mut h, _c) = echo_pair(true, true);
+        h.advance(MS * 1000).unwrap();
+        h.advance(MS * 1000).unwrap();
+        h.advance(MS * 100).unwrap();
+        if echo_us == 1_000_000 {
+            // Coalesced acknowledgement covers two probes. A fresh heartbeat
+            // repeating this echo is legal, but is not another measurement.
+            for time_us in [1, 2] {
+                h.receive(&packet(p::Heartbeat {
+                    time_us,
+                    echo_us: 2_000_000,
+                    held_us: 20_000,
+                }))
+                .unwrap();
+                assert_eq!(h.heartbeat_health().rtt, Some(MS * 80));
+                h.advance(MS * 100).unwrap();
+            }
+        }
+        assert!(matches!(
+            h.receive(&packet(p::Heartbeat {
+                time_us: 3,
+                echo_us,
+                held_us
+            })),
+            Err(Error::Protocol(_))
+        ));
+        assert_eq!(h.platform().released, 1);
+    }
+}

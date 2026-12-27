@@ -189,6 +189,7 @@ enum Capability {
   CAPABILITY_ADAPTIVE = 19; // NetworkFeedback、FrameAck.receive_us
   CAPABILITY_TOUCH = 20;
   CAPABILITY_DESKTOP_LIST = 21;
+  CAPABILITY_HEARTBEAT_ECHO = 22; // Hello only: acknowledge outstanding probes within 5s, not a desktop permission
 }
 
 enum Code {

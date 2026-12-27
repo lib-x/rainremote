@@ -116,7 +116,11 @@ impl<P: ClientPlatform> Client<P> {
             .map_or(LoginMethod::Unspecified, Credentials::method);
         validation::open(&request)?;
         validation::access(&request)?;
-        let offered = endpoint::supported(platform.capabilities());
+        let mut request = request;
+        let echo = Capability::HeartbeatEcho.mask();
+        let offered = endpoint::supported(platform.capabilities())
+            | (request.capabilities.unwrap_or_default() & echo);
+        request.capabilities = request.capabilities.map(|caps| caps & !echo);
         if request.audio && endpoint::scope(offered, &request) & Capability::Audio.mask() == 0 {
             return Err(Error::Unsupported);
         }
@@ -212,7 +216,10 @@ impl<P: ClientPlatform> Client<P> {
     /// # Errors
     /// Refuses a second open on an active or pending desktop. A local direction conflict
     /// returns [`Error::DesktopBusy`] without enqueueing a request or consuming the retry.
-    pub fn retry(&mut self, request: OpenSession) -> Result<(), Error> {
+    pub fn retry(&mut self, mut request: OpenSession) -> Result<(), Error> {
+        request.capabilities = request
+            .capabilities
+            .map(|caps| caps & !Capability::HeartbeatEcho.mask());
         if !self.busy {
             return Err(Error::NotReady);
         }
@@ -438,7 +445,9 @@ impl<P: ClientPlatform> Side for Client<P> {
                     return Err(Error::Version);
                 }
                 if v.capabilities & !self.offered != 0
-                    || v.capabilities & !endpoint::supported(v.capabilities) != 0
+                    || v.capabilities
+                        & !(endpoint::supported(v.capabilities) | Capability::HeartbeatEcho.mask())
+                        != 0
                 {
                     return Err(Error::Unsupported);
                 }
