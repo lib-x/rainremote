@@ -76,12 +76,13 @@ impl Pipeline {
         self.check().is_ok() && !self.sink.is_eos()
     }
     #[cfg(all(feature = "wayland", target_os = "linux"))]
-    pub(crate) fn latest(&self) -> io::Result<Option<RgbImage>> {
+    pub(crate) fn latest(&self, last: &mut RgbImage) -> io::Result<bool> {
         self.check()?;
-        self.sink
-            .try_pull_sample(gst::ClockTime::ZERO)
-            .map(|s| rgb(&s, None))
-            .transpose()
+        let Some(sample) = self.sink.try_pull_sample(gst::ClockTime::ZERO) else {
+            return Ok(false);
+        };
+        read_rgb(&sample, None, last)?;
+        Ok(true)
     }
 }
 
@@ -208,6 +209,18 @@ impl Transform {
 }
 
 pub(super) fn rgb(sample: &gst::Sample, expected: Option<Size>) -> io::Result<RgbImage> {
+    let mut out = RgbImage::default();
+    read_rgb(sample, expected, &mut out)?;
+    Ok(out)
+}
+
+/// Validate the entire sample before modifying a cached Portal picture. Changing
+/// monitor dimensions would also invalidate the absolute input mapping.
+pub(super) fn read_rgb(
+    sample: &gst::Sample,
+    expected: Option<Size>,
+    out: &mut RgbImage,
+) -> io::Result<()> {
     let bad = io::ErrorKind::InvalidData;
     let info = VideoInfo::from_caps(sample.caps().ok_or(bad)?).map_err(io::Error::other)?;
     let (w, h) = (info.width(), info.height());
@@ -215,6 +228,7 @@ pub(super) fn rgb(sample: &gst::Sample, expected: Option<Size>) -> io::Result<Rg
         || !(1..=8192).contains(&w)
         || !(1..=8192).contains(&h)
         || expected.is_some_and(|s| (s.width, s.height) != (w, h))
+        || (out.dimensions() != (0, 0) && out.dimensions() != (w, h))
     {
         return Err(bad.into());
     }
@@ -236,9 +250,11 @@ pub(super) fn rgb(sample: &gst::Sample, expected: Option<Size>) -> io::Result<Rg
     {
         return Err(bad.into());
     }
-    let mut out = RgbImage::new(w, h);
+    if out.dimensions() == (0, 0) {
+        *out = RgbImage::new(w, h);
+    }
     for (src, dst) in plane.chunks_exact(stride).zip(out.chunks_exact_mut(row)) {
         dst.copy_from_slice(&src[..row]);
     }
-    Ok(out)
+    Ok(())
 }

@@ -101,7 +101,7 @@ jobs:
           echo 'dbus-next==0.2.3 --hash=sha256:58948f9aff9db08316734c0be2a120f6dc502124d9642f55e90ac82ffb16a18b' | \
             "$RUNNER_TEMP/portal/bin/pip" install --require-hashes --only-binary=:all: -r /dev/stdin
           "$RUNNER_TEMP/portal/bin/python" scripts/portal-fixture.py
-          xvfb-run -a -s '-screen 0 640x480x24' env RAINREMOTE_XVFB=1 XDG_SESSION_TYPE=x11 cargo test --locked --all-features --test desktop -- --ignored --test-threads=1
+          xvfb-run -a -s '-screen 0 640x480x24 -noreset' env RAINREMOTE_XVFB=1 XDG_SESSION_TYPE=x11 cargo test --locked --all-features --test desktop -- --ignored --test-threads=1
 
   msrv:
     runs-on: ubuntu-latest

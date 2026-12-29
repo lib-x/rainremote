@@ -39,6 +39,10 @@ fn attach<F: Fn() -> bool>(host: &Host, peer: Peer, live: F)
 
 `IdlePolicy::EverySample` 是默认值。`SkipUnchanged` 在缩放和编码之前比较原始 RGB，静止时仍有采集与比较成本。`RefreshJpeg` 在此基础上允许 JPEG 静止至少 350 ms 且该流无在途帧后，以质量值 +12（上限 95）补一帧，仍受共享码率限制。两种策略都不抑制首帧、格式变化或显式关键帧；都会多保留至多一张原图（3840×2160 RGB8 约 24 MiB），会话关闭时释放。不想保留额外图像时使用默认值。
 
+自带采集时，原图后续还要用就调 `RgbEncoder::encode`，不再使用则可调 `encode_owned`。默认实现只借用传入的图，已有编码器无需修改。`NativeDesktop` 默认移交本地采集的图和缩放产生的临时图；需保留的去重原图和 Portal 最新画面只借用。Portal 收到同尺寸有效样本时复用最新画面的 RGB 存储。
+
+`GstEncoder` 对可移交且每行字节数为 4 的倍数的 RGB8 视频输入直接复用像素分配，3840×2160 时少复制 24,883,200 字节/帧。借用图或需填充行尾时仍复制；颜色转换、设备上传等不在此优化之内。
+
 Linux Wayland 用 `NativeDesktop::portal(live)`（JPEG）或以下组合。先按 [README](../README.md) 处理本地 `pending_consent()`。然后在每次网络/定时器驱动之后检查 `portal_ready()`，只在有结果时 `resume()`；**有结果不代表用户同意**。
 
 ```rust

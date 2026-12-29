@@ -83,7 +83,11 @@ fn real_media_roundtrip() {
         .enumerate()
         {
             let image = RgbImage::from_pixel(w, 96, image::Rgb([180, 64, 32]));
-            let f = encoder.encode(request(codec, key), &image).unwrap();
+            let f = if i % 2 == 0 {
+                encoder.encode_owned(request(codec, key), image).unwrap()
+            } else {
+                encoder.encode(request(codec, key), &image).unwrap()
+            };
             assert_eq!(f.size.width, w);
             if key || i == 4 {
                 assert!(f.key);
@@ -282,6 +286,14 @@ fn rgb_rejects_wrong_dimensions_and_corrupt_buffers() {
         pipeline::rgb(&valid, None).unwrap().as_raw(),
         &(1..=12).collect::<Vec<_>>()
     );
+    let mut cached = RgbImage::new(2, 2);
+    let ptr = cached.as_raw().as_ptr();
+    pipeline::read_rgb(&valid, None, &mut cached).unwrap();
+    assert_eq!(cached.as_raw().as_ptr(), ptr);
+    assert_eq!(cached.as_raw(), &(1..=12).collect::<Vec<_>>());
+    let mut stale = RgbImage::new(4, 1);
+    assert!(pipeline::read_rgb(&valid, None, &mut stale).is_err());
+    assert_eq!(stale, RgbImage::new(4, 1));
     let wrong = Size {
         width: 3,
         height: 2,
@@ -289,7 +301,9 @@ fn rgb_rejects_wrong_dimensions_and_corrupt_buffers() {
     };
     assert!(pipeline::rgb(&valid, Some(wrong)).is_err());
     for flags in [gst::BufferFlags::CORRUPTED, gst::BufferFlags::DECODE_ONLY] {
-        assert!(pipeline::rgb(&sample(flags), None).is_err());
+        let mut previous = RgbImage::new(2, 2);
+        assert!(pipeline::read_rgb(&sample(flags), None, &mut previous).is_err());
+        assert_eq!(previous, RgbImage::new(2, 2));
     }
 }
 
@@ -344,4 +358,25 @@ fn real_media_x264_retunes_and_resyncs_in_place() {
     req.quality.fps = 30;
     assert!(encoder.encode(req, &image).unwrap().key);
     assert_ne!(encoder.current.as_ref().unwrap().1.graph(), &graph);
+}
+
+#[test]
+fn aligned_owned_rgb_reuses_pixels_but_never_sends_extra_storage() {
+    use std::borrow::Cow;
+    gst::init().unwrap();
+    let image = RgbImage::from_raw(4, 2, (0..48).collect()).unwrap();
+    let pixels = image.as_raw().as_ptr();
+    let input = rgb_input(Cow::Owned(image));
+    let data = input.map_readable().unwrap();
+    assert_eq!(data.as_ptr(), pixels);
+    assert_eq!(data.as_slice(), (0..24).collect::<Vec<_>>());
+    let padded = RgbImage::from_raw(2, 2, (1..=24).collect()).unwrap();
+    let borrowed = rgb_input(Cow::Borrowed(&padded));
+    let owned = rgb_input(Cow::Owned(padded));
+    for buffer in [borrowed, owned] {
+        assert_eq!(
+            buffer.map_readable().unwrap().as_slice(),
+            &[1, 2, 3, 4, 5, 6, 0, 0, 7, 8, 9, 10, 11, 12, 0, 0]
+        );
+    }
 }

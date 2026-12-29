@@ -162,13 +162,7 @@ impl Portal {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         let screen = self.screen.as_mut().ok_or(io::ErrorKind::NotConnected)?;
-        if let Some(image) = screen.pipeline.latest()? {
-            // A monitor reconfiguration invalidates the absolute input mapping.
-            if image.dimensions() != screen.last.dimensions() {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            screen.last = image;
-        } else if !keyframe && !screen.fresh {
+        if !screen.pipeline.latest(&mut screen.last)? && !keyframe && !screen.fresh {
             return Ok(None);
         }
         screen.fresh = false;
@@ -395,8 +389,9 @@ async fn publish(
         fd.as_raw_fd()
     ))?;
     let last = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut frame = RgbImage::default();
         loop {
-            if let Some(frame) = pipeline.latest()? {
+            if pipeline.latest(&mut frame)? {
                 break Ok::<_, io::Error>(frame);
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -483,13 +478,11 @@ mod tests {
         )
         .unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        let last = loop {
-            if let Some(image) = pipeline.latest().unwrap() {
-                break image;
-            }
+        let mut last = RgbImage::default();
+        while !pipeline.latest(&mut last).unwrap() {
             assert!(std::time::Instant::now() < deadline);
             thread::sleep(Duration::from_millis(5));
-        };
+        }
         let fd = std::fs::File::open("/dev/null").unwrap().into();
         let mut portal = Portal {
             worker: Some(worker),

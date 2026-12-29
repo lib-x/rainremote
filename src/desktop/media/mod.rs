@@ -7,7 +7,7 @@ use crate::{
 };
 use gstreamer as gst;
 use pipeline::Transform;
-use std::{fmt, io, time::Instant};
+use std::{borrow::Cow, fmt, io, time::Instant};
 
 mod pipeline;
 #[cfg(all(feature = "wayland", target_os = "linux"))]
@@ -171,12 +171,46 @@ impl RgbEncoder for GstEncoder {
         self.current = None;
     }
     fn encode(&mut self, req: CaptureRequest, source: &RgbImage) -> io::Result<Frame> {
+        self.encode_rgb(req, Cow::Borrowed(source))
+    }
+    fn encode_owned(&mut self, req: CaptureRequest, source: RgbImage) -> io::Result<Frame> {
+        self.encode_rgb(req, Cow::Owned(source))
+    }
+}
+
+// appsrc can keep a buffer beyond the call. Move packed storage when available;
+// borrowed or padded pictures require a copy. Only expose the actual pixel range.
+fn rgb_input(image: Cow<'_, RgbImage>) -> gst::Buffer {
+    let row = image.width() as usize * 3;
+    let height = image.height() as usize;
+    let stride = row.next_multiple_of(4);
+    let data = if stride == row {
+        match image {
+            Cow::Owned(image) => {
+                let mut data = image.into_raw();
+                data.truncate(row * height);
+                data
+            }
+            Cow::Borrowed(image) => image.as_raw()[..row * height].to_vec(),
+        }
+    } else {
+        let mut padded = vec![0; stride * height];
+        for (src, dst) in image.chunks_exact(row).zip(padded.chunks_exact_mut(stride)) {
+            dst[..row].copy_from_slice(src);
+        }
+        padded
+    };
+    gst::Buffer::from_mut_slice(data)
+}
+
+impl GstEncoder {
+    fn encode_rgb(&mut self, req: CaptureRequest, source: Cow<'_, RgbImage>) -> io::Result<Frame> {
         if req.stream_id != 0 || !self.codecs.contains(&req.codec) {
             return Err(io::ErrorKind::Unsupported.into());
         }
         if req.codec == Codec::Jpeg {
             self.reset();
-            return JpegEncoder.encode(req, source);
+            return JpegEncoder.encode(req, &source);
         }
         let (w, h) = (source.width() & !1, source.height() & !1);
         if !(16..=8192).contains(&source.width())
@@ -193,25 +227,17 @@ impl RgbEncoder for GstEncoder {
             kbps: (req.quality.bitrate_bps / 1000).clamp(1, 102_400),
         };
         // 4:2:0 requires even dimensions. Keep the full field of view; never crop an edge.
-        let even;
         let image = if (w, h) == source.dimensions() {
             source
         } else {
-            even = image::imageops::resize(source, w, h, image::imageops::FilterType::Triangle);
-            &even
+            Cow::Owned(image::imageops::resize(
+                &*source,
+                w,
+                h,
+                image::imageops::FilterType::Triangle,
+            ))
         };
-        let row = w as usize * 3;
-        let stride = row.next_multiple_of(4);
-        let data = if stride == row {
-            image.as_raw()[..row * h as usize].to_vec()
-        } else {
-            let mut padded = vec![0; stride * h as usize];
-            for (src, dst) in image.chunks_exact(row).zip(padded.chunks_exact_mut(stride)) {
-                dst[..row].copy_from_slice(src);
-            }
-            padded
-        };
-        let input = gst::Buffer::from_mut_slice(data);
+        let input = rgb_input(image);
         if let Some((active, pipeline)) = &mut self.current {
             if *active == settings && !req.keyframe {
                 return settings

@@ -48,6 +48,14 @@ pub trait RgbEncoder {
     /// # Errors
     /// Fail on unsupported settings or an incomplete frame. Never relabel another codec.
     fn encode(&mut self, request: CaptureRequest, image: &RgbImage) -> io::Result<Frame>;
+    /// Encode a disposable RGB image. Implementations may transfer its storage directly
+    /// to a media buffer. The default delegates to [`Self::encode`] without cloning.
+    ///
+    /// # Errors
+    /// Same as [`Self::encode`].
+    fn encode_owned(&mut self, request: CaptureRequest, image: RgbImage) -> io::Result<Frame> {
+        self.encode(request, &image)
+    }
     /// Forget reference frames and release resources at a privacy boundary.
     fn reset(&mut self) {}
 }

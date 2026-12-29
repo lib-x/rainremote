@@ -260,10 +260,11 @@ impl<F: Fn() -> bool, E: RgbEncoder> Capture for NativeDesktop<F, E> {
         {
             return Ok(None);
         }
-        let frame = encode_scaled(&mut self.encoder, request, &image)?;
-        if self.idle != IdlePolicy::EverySample {
-            self.previous = Some((request, image.into_owned()));
+        if self.idle == IdlePolicy::EverySample {
+            return encode_scaled(&mut self.encoder, request, image).map(Some);
         }
+        let frame = encode_scaled(&mut self.encoder, request, Cow::Borrowed(&image))?;
+        self.previous = Some((request, image.into_owned()));
         Ok(Some(frame))
     }
 
@@ -280,7 +281,7 @@ impl<F: Fn() -> bool, E: RgbEncoder> Capture for NativeDesktop<F, E> {
             && request.quality.scale_percent == last.quality.scale_percent
             && request.quality.jpeg_quality > last.quality.jpeg_quality
         {
-            return encode_scaled(&mut self.encoder, request, image).map(Some);
+            return encode_scaled(&mut self.encoder, request, Cow::Borrowed(image)).map(Some);
         }
         Ok(None)
     }
@@ -289,7 +290,7 @@ impl<F: Fn() -> bool, E: RgbEncoder> Capture for NativeDesktop<F, E> {
 fn encode_scaled(
     encoder: &mut impl RgbEncoder,
     request: CaptureRequest,
-    image: &super::RgbImage,
+    image: Cow<'_, super::RgbImage>,
 ) -> io::Result<Frame> {
     let (w, h) = image.dimensions();
     if w == 0 || h == 0 || w > 8192 || h > 8192 {
@@ -303,10 +304,13 @@ fn encode_scaled(
     }
     let fit = |d| ((f64::from(d) * factor).floor() as u32).max(1);
     if factor < 1. {
-        let scaled = imageops::resize(image, fit(w), fit(h), imageops::FilterType::Triangle);
-        encoder.encode(request, &scaled)
-    } else {
-        encoder.encode(request, image)
+        let scaled = imageops::resize(&*image, fit(w), fit(h), imageops::FilterType::Triangle);
+        drop(image);
+        return encoder.encode_owned(request, scaled);
+    }
+    match image {
+        Cow::Owned(image) => encoder.encode_owned(request, image),
+        Cow::Borrowed(image) => encoder.encode(request, image),
     }
 }
 impl<F: Fn() -> bool, E: RgbEncoder> Input for NativeDesktop<F, E> {
@@ -354,5 +358,54 @@ impl<F: Fn() -> bool, E: RgbEncoder> Input for NativeDesktop<F, E> {
             }
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Quality, desktop::RgbImage};
+
+    #[derive(Default)]
+    struct Probe {
+        owned: Vec<(u32, u32)>,
+    }
+    impl RgbEncoder for Probe {
+        fn encoders(&self) -> &[Codec] {
+            &[Codec::Jpeg]
+        }
+        fn encode(&mut self, request: CaptureRequest, image: &RgbImage) -> io::Result<Frame> {
+            JpegEncoder.encode(request, image)
+        }
+        fn encode_owned(&mut self, request: CaptureRequest, image: RgbImage) -> io::Result<Frame> {
+            self.owned.push(image.dimensions());
+            JpegEncoder.encode_owned(request, image)
+        }
+    }
+
+    #[test]
+    fn only_disposable_images_transfer_ownership() {
+        let mut encoder = Probe::default();
+        let image = RgbImage::new(64, 32);
+        let mut req = CaptureRequest {
+            stream_id: 0,
+            codec: Codec::Jpeg,
+            keyframe: true,
+            max_size: None,
+            quality: Quality {
+                bitrate_bps: 1_200_000,
+                fps: 30,
+                window: 4,
+                jpeg_quality: 80,
+                scale_percent: 100,
+            },
+        };
+        encode_scaled(&mut encoder, req, Cow::Borrowed(&image)).unwrap();
+        assert!(encoder.owned.is_empty());
+        req.quality.scale_percent = 50;
+        encode_scaled(&mut encoder, req, Cow::Borrowed(&image)).unwrap();
+        req.quality.scale_percent = 100;
+        encode_scaled(&mut encoder, req, Cow::Owned(image)).unwrap();
+        assert_eq!(encoder.owned, [(32, 16), (64, 32)]);
     }
 }
