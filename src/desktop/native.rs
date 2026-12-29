@@ -124,7 +124,7 @@ impl<F: Fn() -> bool, E: RgbEncoder> HostPlatform for NativeDesktop<F, E> {
         {
             return Err(io::ErrorKind::Unsupported.into());
         }
-        let (name, picture) = match &mut self.backend {
+        let (name, picture, cursor_embedded) = match &mut self.backend {
             #[cfg(any(feature = "x11", not(target_os = "linux")))]
             Backend::Local(screen) => {
                 use super::os::Screen;
@@ -134,7 +134,7 @@ impl<F: Fn() -> bool, E: RgbEncoder> HostPlatform for NativeDesktop<F, E> {
                 let local = Screen::open(!o.read_only)?;
                 let picture = local.size()?;
                 *screen = Some(Box::new(local));
-                (Screen::NAME, picture)
+                (Screen::NAME, picture, false)
             }
             #[cfg(all(feature = "wayland", target_os = "linux"))]
             Backend::Portal(portal) => {
@@ -145,7 +145,7 @@ impl<F: Fn() -> bool, E: RgbEncoder> HostPlatform for NativeDesktop<F, E> {
                         ..Default::default()
                     }));
                 };
-                ("xdg-portal-pipewire", picture)
+                ("xdg-portal-pipewire", picture, true)
             }
         };
         if !crate::validation::size(&picture) {
@@ -155,6 +155,7 @@ impl<F: Fn() -> bool, E: RgbEncoder> HostPlatform for NativeDesktop<F, E> {
         Ok(Opening::Ready(SessionReady {
             backend: name.into(),
             picture: Some(picture),
+            cursor_embedded,
             read_only: o.read_only,
             desktop: DesktopMode::Physical.into(),
             encoders,

@@ -45,6 +45,7 @@ class Portal:
                 assert opts['persist_mode'].value == 0
             elif method == 'SelectSources':
                 assert 'persist_mode' not in opts and not opts['multiple'].value
+                assert opts['cursor_mode'].value == 2  # EMBEDDED
             else:
                 assert msg.body[0] == self.session
                 props = {'size': Variant('(ii)', [320, 240]), 'source_type': Variant('u', 1),

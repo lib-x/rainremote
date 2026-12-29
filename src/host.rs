@@ -638,6 +638,8 @@ impl<P: HostPlatform> HostSession<P> {
                 if !v.decoders.iter().all(|id| self.decoders.contains(id)) {
                     return self.reject(Code::Protocol);
                 }
+                let old_codec = self.video.codec;
+                let old_quality = self.policy.quality();
                 if !v.decoders.is_empty() {
                     let Some(codec) = v
                         .decoders
@@ -650,9 +652,19 @@ impl<P: HostPlatform> HostSession<P> {
                     };
                     self.video.codec = codec;
                 }
-                self.video.size = v.max_size;
-                self.video.reset();
                 self.policy.preference(v);
+                let quality = self.policy.quality();
+                // Do not restart every stream for a repeated preference or a window change.
+                // A static source still needs to redraw when the requested picture changes.
+                if old_codec != self.video.codec
+                    || self.video.size != v.max_size
+                    || old_quality.scale_percent != quality.scale_percent
+                    || (self.video.codec == proto::Codec::Jpeg
+                        && old_quality.jpeg_quality != quality.jpeg_quality)
+                {
+                    self.video.size = v.max_size;
+                    self.video.reset();
+                }
                 return Ok(());
             }
             Packet::ClipboardMirror(v) => self.mirror = v.enabled,

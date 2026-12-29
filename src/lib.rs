@@ -9,7 +9,7 @@
 //! By default inspect [`HostSession::pending_consent`] and call [`HostSession::respond`]
 //! for each open, or install an explicit local policy with [`Host::with_consent`].
 //! Discovery, encryption and OS consent remain the application’s responsibility.
-//! See [features and plugin requirements](https://github.com/lib-x/rainremote/blob/v0.2.0/docs/features.md)
+//! See [features and plugin requirements](https://github.com/lib-x/rainremote/blob/v0.2.1/docs/features.md)
 //! for optional X11, Windows, macOS, Wayland, video and hardware decoding adapters.
 //!
 //! ```

@@ -139,6 +139,7 @@ fn private_portal_roundtrip() {
         session.resume().unwrap();
         pump(&mut session, &mut client);
         assert_eq!(client.ready().unwrap().read_only, read_only);
+        assert!(client.ready().unwrap().cursor_embedded);
         assert_eq!(session.platform_mut().input().is_none(), read_only);
         assert!(session.capture(0).unwrap());
         pump(&mut session, &mut client);

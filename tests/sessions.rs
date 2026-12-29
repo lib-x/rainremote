@@ -506,6 +506,69 @@ fn fragmented_video_allows_control_and_ordered_reconfiguration() {
     assert!(frames[1].1.key);
 }
 #[test]
+fn video_preferences_preserve_the_chain_until_format_changes_or_resync() {
+    let (mut h, mut c) = pair(&direct());
+    assert!(h.capture(0).unwrap());
+    pump(&mut h, &mut c);
+    let smaller = Some(p::Size {
+        width: 640,
+        height: 360,
+        scale: 1.,
+    });
+    for (window, max_size, resync, key) in [
+        (4, None, false, false),
+        (2, None, false, false),
+        (2, smaller, false, true),
+        (2, smaller, false, false),
+        (2, smaller, true, true),
+        (2, None, false, true),
+    ] {
+        if resync {
+            c.send(p::KeyframeRequest::default()).unwrap();
+        }
+        c.send(p::VideoPreference {
+            decoders: vec![Codec::H264.into()],
+            max_in_flight: window,
+            max_size,
+            ..Default::default()
+        })
+        .unwrap();
+        pump(&mut c, &mut h);
+        assert_eq!(h.quality().window, window);
+        h.advance(40 * MS).unwrap();
+        assert!(h.capture(0).unwrap());
+        pump(&mut h, &mut c);
+        let (cfg, frame) = c.platform().frames.last().unwrap();
+        assert_eq!(cfg.size, max_size.or(Some(size())));
+        assert_eq!(frame.key, key, "seq {}", frame.seq);
+    }
+}
+
+#[test]
+fn feedback_requires_persistent_pressure_of_the_same_kind() {
+    for network_last in [false, true] {
+        let (mut h, mut c) = pair(&direct());
+        let original = h.quality();
+        for (report_id, network) in [(1, !network_last), (2, network_last), (3, network_last)] {
+            c.send(p::NetworkFeedback {
+                report_id,
+                queue_us: Some(if network { 0 } else { 100_000 }),
+                loss_per_mille: Some(if network { 30 } else { 0 }),
+                ..Default::default()
+            })
+            .unwrap();
+            pump(&mut c, &mut h);
+            if report_id < 3 {
+                assert_eq!(h.quality(), original);
+            }
+        }
+        let reduced = h.quality();
+        assert!(reduced.fps < original.fps);
+        assert_eq!(reduced.bitrate_bps < original.bitrate_bps, network_last);
+    }
+}
+
+#[test]
 fn feedback_uses_baselines_persistence_and_monotone_ids() {
     let (mut h, mut c) = pair(
         &Host::with_limits(Limits::new(20_000_000, 240, 32))

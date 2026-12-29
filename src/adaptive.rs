@@ -54,11 +54,23 @@ pub struct Quality {
 // Each decrease applies at most once per second, even when four streams all ACK.
 const COOLDOWN: Duration = Duration::from_secs(1);
 const RECOVERY: Duration = Duration::from_secs(3);
+
+// Require two consecutive samples from the same source and of the same kind.
+#[derive(Default)]
+struct Pressure(bool);
+
+impl Pressure {
+    fn persistent(&mut self, bad: bool) -> bool {
+        let previous = std::mem::replace(&mut self.0, bad);
+        previous && bad
+    }
+}
+
 // Each source has its own time base: never compare transport RTT to frame turnaround.
 #[derive(Default)]
 struct Delay {
     baseline: Option<(Duration, Duration)>,
-    strikes: u8,
+    pressure: Pressure,
 }
 
 impl Delay {
@@ -68,14 +80,6 @@ impl Delay {
             (*at, *base) = (now, sample);
         }
         sample.saturating_sub(*base) > (*base / 3).max(Duration::from_millis(25))
-    }
-    fn persistent(&mut self, bad: bool) -> bool {
-        self.strikes = if bad {
-            self.strikes.saturating_add(1)
-        } else {
-            0
-        };
-        self.strikes >= 2
     }
 }
 
@@ -90,8 +94,9 @@ pub(crate) struct Adaptive {
     last_sample: Option<Duration>,
     heartbeat: Delay,
     transport: Delay,
+    reported_queue: Pressure,
     turnaround: Delay,
-    renderer: Delay,
+    renderer: Pressure,
 }
 
 impl Adaptive {
@@ -107,8 +112,9 @@ impl Adaptive {
             last_sample: None,
             heartbeat: Delay::default(),
             transport: Delay::default(),
+            reported_queue: Pressure::default(),
             turnaround: Delay::default(),
-            renderer: Delay::default(),
+            renderer: Pressure::default(),
         }
     }
 
@@ -197,8 +203,9 @@ impl Adaptive {
         let slow = report
             .queue_us
             .is_some_and(|n| Duration::from_micros(n.into()) > self.render_limit());
-        if self.transport.persistent(network || slow) {
-            self.reduce(now, network, report.goodput_bps);
+        let backlogged = self.transport.pressure.persistent(network);
+        if self.reported_queue.persistent(slow) || backlogged {
+            self.reduce(now, backlogged, report.goodput_bps);
         } else if network || slow {
             self.healthy_since = None;
         } else if report.rtt_us.is_some()
@@ -211,7 +218,7 @@ impl Adaptive {
 
     pub fn rtt(&mut self, now: Duration, rtt: Duration) {
         let delayed = self.heartbeat.elevated(now, rtt);
-        if self.heartbeat.persistent(delayed) {
+        if self.heartbeat.pressure.persistent(delayed) {
             self.reduce(now, true, None);
         }
     }
@@ -224,7 +231,7 @@ impl Adaptive {
                 Duration::from_micros(us.into())
                     > self.render_limit().max(Duration::from_millis(25))
             });
-        let backlogged = self.turnaround.persistent(network);
+        let backlogged = self.turnaround.pressure.persistent(network);
         if self.renderer.persistent(slow) || backlogged {
             self.reduce(now, backlogged, None);
         } else if network || slow {
