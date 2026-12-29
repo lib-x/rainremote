@@ -116,6 +116,48 @@ pub(super) struct Transform {
     duration: gst::ClockTime,
 }
 impl Transform {
+    #[cfg(all(test, feature = "h264"))]
+    pub fn graph(&self) -> &gst::Pipeline {
+        &self.pipeline.graph
+    }
+
+    /// Only the named x264 element has a tested live update path. A plugin that
+    /// cannot honor the change must be replaced before the next input picture.
+    pub fn update_x264(&self, kbps: Option<u32>, keyframe: bool) -> bool {
+        use gst::glib::{ParamFlags, ParamSpecUInt};
+        let Some(encoder) = self.pipeline.graph.by_name("x264") else {
+            return false;
+        };
+        if let Some(rate) = kbps {
+            let Some(property) = encoder.find_property("bitrate") else {
+                return false;
+            };
+            let Some(bounds) = property.downcast_ref::<ParamSpecUInt>() else {
+                return false;
+            };
+            if !property
+                .flags()
+                .contains(ParamFlags::READWRITE | gst::PARAM_FLAG_MUTABLE_PLAYING)
+                || property.flags().contains(ParamFlags::CONSTRUCT_ONLY)
+                || !(bounds.minimum()..=bounds.maximum()).contains(&rate)
+            {
+                return false;
+            }
+            encoder.set_property("bitrate", rate);
+            if encoder.property::<u32>("bitrate") != rate {
+                return false;
+            }
+        }
+        !keyframe
+            || encoder.static_pad("src").is_some_and(|pad| {
+                pad.send_event(
+                    gstreamer_video::UpstreamForceKeyUnitEvent::builder()
+                        .all_headers(true)
+                        .build(),
+                )
+            })
+    }
+
     pub fn new(chain: &str, fps: u32) -> io::Result<Self> {
         let pipeline = Pipeline::start(
             &format!("appsrc name=input format=time is-live=true max-buffers=1 {chain}"),

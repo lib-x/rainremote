@@ -292,3 +292,56 @@ fn rgb_rejects_wrong_dimensions_and_corrupt_buffers() {
         assert!(pipeline::rgb(&sample(flags), None).is_err());
     }
 }
+
+#[cfg(feature = "h264")]
+#[test]
+#[ignore = "requires x264enc, h264parse and an H.264 decoder"]
+fn real_media_x264_retunes_and_resyncs_in_place() {
+    use gst::prelude::*;
+    let mut encoder = GstEncoder::new(&[Codec::H264]).unwrap();
+    let image = RgbImage::from_pixel(160, 96, image::Rgb([180, 64, 32]));
+    let mut req = request(Codec::H264, true);
+    assert!(encoder.encode(req, &image).unwrap().key);
+    let graph = encoder.current.as_ref().unwrap().1.graph().clone();
+    req.keyframe = false;
+    req.quality.bitrate_bps = 900_000;
+    let next = encoder.encode(req, &image).unwrap();
+    assert_eq!(encoder.current.as_ref().unwrap().1.graph(), &graph);
+    assert!(!next.key);
+    assert_eq!(
+        graph.by_name("x264").unwrap().property::<u32>("bitrate"),
+        900
+    );
+    req.keyframe = true;
+    let key = encoder.encode(req, &image).unwrap();
+    assert!(key.key);
+    assert_eq!(encoder.current.as_ref().unwrap().1.graph(), &graph);
+    // A brand new decoder has no SPS/PPS or reference pictures from the old chain.
+    let mut viewer = GstViewer::new(&[Codec::H264], DecodePolicy::Software, |_| Ok(())).unwrap();
+    let config = VideoConfig {
+        config_id: 1,
+        first_seq: 1,
+        size: Some(key.size),
+        codec: req.codec.into(),
+        ..Default::default()
+    };
+    assert!(matches!(
+        viewer
+            .present(
+                &config,
+                VideoFrame {
+                    config_id: 1,
+                    seq: 1,
+                    key: true,
+                    data: key.data,
+                    ..Default::default()
+                }
+            )
+            .unwrap(),
+        Presentation::Presented(_)
+    ));
+    req.keyframe = false;
+    req.quality.fps = 30;
+    assert!(encoder.encode(req, &image).unwrap().key);
+    assert_ne!(encoder.current.as_ref().unwrap().1.graph(), &graph);
+}

@@ -74,7 +74,7 @@ impl Settings {
         let gop = fps * 2;
         let encoder = match codec {
             Codec::H264 => format!(
-                "x264enc bitrate={kbps} speed-preset=ultrafast tune=zerolatency threads=4 key-int-max={gop} byte-stream=true bframes=0 ! h264parse config-interval=-1"
+                "x264enc name=x264 bitrate={kbps} speed-preset=ultrafast tune=zerolatency threads=4 key-int-max={gop} byte-stream=true bframes=0 ! h264parse config-interval=-1"
             ),
             Codec::H265 => format!(
                 "x265enc bitrate={kbps} speed-preset=ultrafast tune=zerolatency key-int-max={gop} option-string=pools=none:frame-threads=1:repeat-headers=1 ! h265parse config-interval=-1"
@@ -96,10 +96,35 @@ impl Settings {
             fps,
         )
     }
+
+    fn frame(
+        self,
+        pipeline: &mut Transform,
+        input: gst::Buffer,
+        require_key: bool,
+    ) -> io::Result<Frame> {
+        let output = pipeline.run(input, true)?;
+        let buffer = output.buffer().ok_or(io::ErrorKind::InvalidData)?;
+        let key = !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT);
+        if require_key && !key {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let data = buffer.map_readable().map_err(io::Error::other)?.to_vec();
+        Ok(Frame {
+            size: Size {
+                width: self.w,
+                height: self.h,
+                scale: 1.,
+            },
+            key,
+            data,
+        })
+    }
 }
 
 /// Single-stream, CPU-based RGB encoder. GStreamer and plugins are installed by the
-/// application. A parameter change or resync starts a fresh dependency chain.
+/// application. x264 can update bitrate and force a keyframe without restarting.
+/// Incompatible settings or unsupported live updates rebuild the pipeline.
 pub struct GstEncoder {
     codecs: Vec<Codec>,
     current: Option<(Settings, Transform)>,
@@ -167,11 +192,6 @@ impl RgbEncoder for GstEncoder {
             fps: req.quality.fps,
             kbps: (req.quality.bitrate_bps / 1000).clamp(1, 102_400),
         };
-        let restart = req.keyframe || self.current.as_ref().is_none_or(|(s, _)| *s != settings);
-        if restart {
-            self.reset();
-            self.current = Some((settings, settings.build()?));
-        }
         // 4:2:0 requires even dimensions. Keep the full field of view; never crop an edge.
         let even;
         let image = if (w, h) == source.dimensions() {
@@ -191,25 +211,35 @@ impl RgbEncoder for GstEncoder {
             }
             padded
         };
-        let (_, pipeline) = self.current.as_mut().ok_or(io::ErrorKind::NotConnected)?;
-        let output = pipeline
-            .run(gst::Buffer::from_mut_slice(data), true)
-            .inspect_err(|_| self.reset())?;
-        let buffer = output.buffer().ok_or(io::ErrorKind::InvalidData)?;
-        let key = !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT);
-        if restart && !key {
-            return Err(io::ErrorKind::InvalidData.into());
+        let input = gst::Buffer::from_mut_slice(data);
+        if let Some((active, pipeline)) = &mut self.current {
+            if *active == settings && !req.keyframe {
+                return settings
+                    .frame(pipeline, input, false)
+                    .inspect_err(|_| self.reset());
+            }
+            let rate = (active.kbps != settings.kbps).then_some(settings.kbps);
+            let same_format = Settings {
+                kbps: settings.kbps,
+                ..*active
+            } == settings;
+            // Keep a reference to the RGB input until the updated graph produces a
+            // validated AU. A refused event, delta instead of IDR or bus error gets
+            // one fresh graph and one retry; never send the failed access unit.
+            if same_format
+                && settings.codec == Codec::H264
+                && pipeline.update_x264(rate, req.keyframe)
+                && let Ok(frame) = settings.frame(pipeline, input.clone(), req.keyframe)
+            {
+                *active = settings;
+                return Ok(frame);
+            }
         }
-        let data = buffer.map_readable().map_err(io::Error::other)?.to_vec();
-        Ok(Frame {
-            size: Size {
-                width: w,
-                height: h,
-                scale: 1.,
-            },
-            key,
-            data,
-        })
+        self.reset();
+        let mut pipeline = settings.build()?;
+        let frame = settings.frame(&mut pipeline, input, true)?;
+        self.current = Some((settings, pipeline));
+        Ok(frame)
     }
 }
 
