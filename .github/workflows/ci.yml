@@ -95,6 +95,8 @@ jobs:
             cargo check --locked --features "$feature"
           done
           cargo test --locked --all-features --lib real_media -- --ignored --nocapture
+          cargo run --locked --all-features --example codec_probe -- h264 software
+          cargo run --locked --all-features --example codec_probe -- h265 software
           RAINREMOTE_ISOLATED_BUS=1 DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null/rainremote-test-bus \
             cargo test --locked --all-features --test portal missing_portal -- --ignored
           python3 -m venv "$RUNNER_TEMP/portal"

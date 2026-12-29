@@ -95,7 +95,7 @@ fn real_media_roundtrip() {
             }
             if f.key && matches!(codec, Codec::H264 | Codec::H265) {
                 assert!(
-                    encoder::independent(codec, &f.data),
+                    encoder::picture(codec, &f.data) == Some(encoder::Picture::Key),
                     "{codec:?} missing IDR or headers"
                 );
             }
@@ -327,7 +327,7 @@ fn real_media_x264_retunes_and_resyncs_in_place() {
     assert_eq!(encoder.graph(), &graph);
     assert!(!next.key);
     assert_eq!(
-        graph.by_name("x264").unwrap().property::<u32>("bitrate"),
+        graph.by_name("encoder").unwrap().property::<u32>("bitrate"),
         900
     );
     req.keyframe = true;
@@ -412,91 +412,4 @@ fn hardware_only_encoder_excludes_software_and_unsupported_formats() {
     let enc = GstEncoder::with_policy(&[Codec::Jpeg], EncodePolicy::PreferHardware).unwrap();
     assert_eq!(enc.encoders(), &[Codec::Jpeg]);
     assert_eq!(enc.active_encoder(), None);
-}
-
-// An independent, fresh software viewer at resync catches missing headers or
-// references to an older graph. Only synthetic pictures, never a desktop.
-#[cfg(all(feature = "hwencode", any(feature = "h264", feature = "h265")))]
-fn probe_encoder(codec: Codec, policy: EncodePolicy) {
-    let mut encoder = GstEncoder::with_policy(&[codec], policy).unwrap();
-    let mut req = request(codec, true);
-    req.quality.fps = 30;
-    req.quality.bitrate_bps = 4_000_000;
-    let red = |seq: u64| if seq.is_multiple_of(2) { 180u8 } else { 60u8 };
-    let mut last = None;
-    for start in [1, 7] {
-        let mut expected = start;
-        let mut viewer = GstViewer::new(&[codec], DecodePolicy::Software, |image| {
-            assert_eq!(image.dimensions(), (1280, 720));
-            assert!(
-                image.get_pixel(100, 100)[0].abs_diff(red(expected)) < 25,
-                "wrong picture at {expected}"
-            );
-            expected += 1;
-            Ok(())
-        })
-        .unwrap();
-        for seq in start..start + 6 {
-            req.keyframe = seq == start;
-            if seq == 4 {
-                req.quality.bitrate_bps = 2_000_000;
-            }
-            let image = RgbImage::from_pixel(1280, 720, image::Rgb([red(seq), 90, 40]));
-            let frame = encoder.encode_owned(req, image).unwrap();
-            let info = encoder.active_encoder().unwrap();
-            if policy == EncodePolicy::HardwareOnly {
-                assert!(info.hardware);
-            }
-            if req.keyframe || last != Some(info) {
-                assert!(frame.key && encoder::independent(codec, &frame.data));
-                eprintln!("{codec:?} {policy:?} frame={seq} {info:?}");
-                last = Some(info);
-            }
-            let config = VideoConfig {
-                codec: codec.into(),
-                config_id: 1,
-                first_seq: start,
-                size: Some(frame.size),
-                ..Default::default()
-            };
-            let video = VideoFrame {
-                seq,
-                config_id: 1,
-                key: frame.key,
-                data: frame.data,
-                ..Default::default()
-            };
-            assert!(matches!(
-                viewer.present(&config, video).unwrap(),
-                Presentation::Presented(_)
-            ));
-        }
-        drop(viewer);
-        assert_eq!(expected, start + 6);
-    }
-}
-
-#[cfg(all(feature = "hwencode", any(feature = "h264", feature = "h265")))]
-#[test]
-#[ignore = "requires software encoders, parsers and decoders for enabled H.26x formats"]
-fn real_media_encoder_probe_software_control() {
-    for codec in [Codec::H264, Codec::H265] {
-        if enabled(codec) {
-            probe_encoder(codec, EncodePolicy::Software);
-        }
-    }
-}
-
-#[cfg(all(feature = "hwencode", feature = "h264"))]
-#[test]
-#[ignore = "target machine only: requires a real hardware H.264 encoder and software decoder"]
-fn hardware_encode_h264_on_device() {
-    probe_encoder(Codec::H264, EncodePolicy::HardwareOnly);
-}
-
-#[cfg(all(feature = "hwencode", feature = "h265"))]
-#[test]
-#[ignore = "target machine only: requires a real hardware H.265 encoder and software decoder"]
-fn hardware_encode_h265_on_device() {
-    probe_encoder(Codec::H265, EncodePolicy::HardwareOnly);
 }

@@ -122,7 +122,8 @@ fn connect<F: FnMut(RgbImage) -> io::Result<()>>(local: &Host, verified_target: 
 # }
 ```
 
-- 不启用 `hwdecode` 时用 `DecodePolicy::Software`。`PreferHardware` 先尝试显式硬解器，同编码软件回退只能从独立帧开始；预测帧失败返回 `NeedKeyframe`，不显示、不 ACK。`HardwareOnly` 排除 JPEG 和 CPU 候选；初始化或解码失败会报错，不改策略。没有可用交集时也报错。
+- **硬解会自动探测，但不是默认开启。** `hwdecode` 只编入策略选项，还要启用具体格式（如 `h264`）。`DecodePolicy::default()` 是 `Software`，即使编入所有 feature 也只用软解。查看端的硬解和提供端的硬编互不依赖。
+- `PreferHardware` 无需指定显卡。构造时按本地候选顺序筛选 GStreamer 插件与输入格式；收到独立帧后才实际试解。硬解失败时继续尝试同格式候选，最后才用软解。预测帧失败时不显示、不 ACK，`Client` 收到 `NeedKeyframe` 后自动请求独立帧再切换。`HardwareOnly` 排除 JPEG 和所有软解；无候选或所有候选都失败时返回错误。
 - `client.platform().active_decoder()` 只在解码且 `display` 成功后返回 `DecoderInfo { name, hardware, .. }`。这是实际产出当前画面的插件，不是 GPU 利用率证明。解码器不能由对端指定。不会把损坏的 H.264 当作 JPEG；变更格式只能走双方已协商范围内的 `VideoPreference` 和新 `VideoConfig`。
 - 内置路径单流 `stream_id=0`、RGB8、同步采集/编解码/呈现。把会话放在专用线程，别阻塞 UI 或异步反应器。回调必须在真正显示后才成功；异步渲染应实现 `ClientPlatform`，用 `Deferred` + `Client::presented`。有 GPU 纹理或硬编管线时可直接实现 `Capture`，避免 RGB 往返。只有自定义 CPU 编码器时实现 `RgbEncoder`，在 `reset` 清理参考帧。
 
@@ -140,22 +141,35 @@ fn connect<F: FnMut(RgbImage) -> io::Result<()>>(local: &Host, verified_target: 
 
 需要 `appsrc`、`appsink` 和 `videoconvert`。硬解候选包括 D3D11/12、VA、V4L2 stateless、NVDEC、QSV、VideoToolbox `vtdec_hw`。用 `gst-inspect-1.0` 检查具体插件。注册、caps 匹配只是候选；驱动、格式、设备访问、可下载为系统内存的 RGB 输出和低延迟模式都需实测。库不安装驱动或提升权限。
 
-硬编按顺序尝试 NVENC（`nvh264enc` / `nvh265enc`）、QSV（`qsvh264enc` / `qsvh265enc`）、VA（`vah264enc` / `vah265enc`）、VideoToolbox（仅 `vtenc_h264_hw` / `vtenc_h265_hw`）。需要支持系统内存 NV12 输入的插件、相应解析器、驱动及设备访问权限；具体插件及低延迟属性可能要求更新的 GStreamer。硬编参数变化和显式关键帧请求会重建管线。每个标记为独立帧的硬编 AU 都要在 IDR 前包含 H.264 SPS/PPS 或 H.265 VPS/SPS/PPS。插件注册或 caps 匹配不证明能出帧；**本候选版尚未在物理 GPU 验收**。
+硬编按顺序尝试 NVENC（`nvh264enc` / `nvh265enc`）、QSV（`qsvh264enc` / `qsvh265enc`）、VA（`vah264enc` / `vah265enc`）、VideoToolbox（仅 `vtenc_h264_hw` / `vtenc_h265_hw`）。需要支持系统内存 NV12 输入的插件、相应解析器、驱动及设备访问权限；具体插件及低延迟属性可能要求更新的 GStreamer。插件注册或 caps 匹配不证明能出帧；**本候选版尚未在物理 GPU 验收**。
 
-内置视频编码以 4:2:0 输出，缩放后每边至少 16 像素，奇数向下缩至偶数，实际最小/最大尺寸和帧率还受插件限制。H.264 在尺寸与 fps 不变时优先热调 `x264enc` 码率、用 `ForceKeyUnit` 请求带头信息的独立帧；插件不支持、请求失败或未得到要求的关键帧时重建一次。更换编码、尺寸、fps 或其他编码器的参数变更/强制关键帧仍重建。解码要求每个访问单元立即产生一张对应画面，无 B 帧重排；每次拉取样本最多等 750 ms（不含驱动初始化、回调或候选切换）。这是一条兼容性路径，不是零拷贝或高帧率保证。实机同时测输入到显示 p95/p99、帧间隔、内存、GPU 占用和丢帧，在弱网和冷启动下分别测。Host 和 Client 都要提高默认上限才能协商 120/240 fps。
+- 编码格式、尺寸和 fps 不变时，硬编和 `x264enc` 优先复用管线。仅在插件声明播放时可写、码率在范围内且写后回读一致时热调；需要独立帧时发 `ForceKeyUnit` 请求并要求带参数集。热调不支持、请求失败或输出异常时先冷启动一次，再按策略换候选。格式、尺寸、fps 变化及其他软编的调码率或关键帧请求仍重建。
+- 硬编的 H.264/H.265 输出检查 Annex B 起始码、首个切片和关键帧标记是否相符。独立帧需在 IDR 前携带 H.264 SPS/PPS 或 H.265 VPS/SPS/PPS。仅有参数集、空切片头或标记不符时重试原图。这是结构检查，不代替实际解码。
+
+内置视频编码以 4:2:0 输出，缩放后每边至少 16 像素，奇数向下缩至偶数，实际最小/最大尺寸和帧率还受插件限制。解码要求每个访问单元立即产生一张对应画面，无 B 帧重排；每次拉取样本最多等 750 ms（不含驱动初始化、回调或候选切换）。这是一条兼容性路径，不是零拷贝或高帧率保证。实机同时测输入到显示 p95/p99、帧间隔、内存、GPU 占用和丢帧，在弱网和冷启动下分别测。Host 和 Client 都要提高默认上限才能协商 120/240 fps。
 
 ```sh
 # Linux 合成帧软件往返、失去解码器与撤权，非物理 GPU 测试
 cargo test --locked --all-features --lib real_media -- --ignored --nocapture
 # 独立 D-Bus、模拟 Portal + 真实 PipeWire 合成源；需 python 的 dbus-next、pipewire-bin、dbus-daemon、gst-launch-1.0
 python3 scripts/portal-fixture.py
-# 按目标机的格式运行；需要硬编插件、驱动、对应解析器和软件解码器。没有硬编将失败。
-cargo test --locked --features h264,hwencode --lib hardware_encode_h264_on_device -- --ignored --nocapture
-cargo test --locked --features h265,hwencode --lib hardware_encode_h265_on_device -- --ignored --nocapture
-# 仅在具备 H.264 硬解器、驱动和 x264enc 的目标机运行；严格策略，不能软解通过
-cargo test --locked --features h264,hwdecode --lib hardware_only_h264_on_device -- --ignored --nocapture
 ```
 
-硬编验收应看到所选用例实际执行、`hardware: true` 和测试通过。每个用例用 12 张 1280×720 合成图，30 fps 配置，切换码率并在第 7 帧请求独立帧、用新软件解码器验证顺序和颜色；不是实时帧率或吞吐测试。CI 的同流程软件对照和模拟设备丢失测试不计入硬编验收。
+### 在目标机验证自动选择与回退
+
+在本仓库运行 `codec_probe`，不读取桌面、不建立网络连接。每次只测一端，另一端使用软件编解码器。需安装对应格式的解析器、插件和驱动；H.265 同时替换命令中的两处 `h264`。
+
+```sh
+# 查看端：优先硬解，观察每帧实际使用的 decoder；然后禁止软解
+cargo run --locked --features h264,hwdecode --example codec_probe -- h264 prefer-decode
+cargo run --locked --features h264,hwdecode --example codec_probe -- h264 strict-decode
+# 提供端：优先硬编，观察每帧实际使用的 encoder；然后禁止软编
+cargo run --locked --features h264,hwencode --example codec_probe -- h264 prefer-encode
+cargo run --locked --features h264,hwencode --example codec_probe -- h264 strict-encode
+# 纯软件对照
+cargo run --locked --features h264 --example codec_probe -- h264 software
+```
+
+`prefer-*` 成功不等于用了 GPU，检查对应一端的 `hardware=true`。`strict-*` 没有可用硬件时以非零状态退出。探针在进程内用 12 张不同颜色的 1280×720 合成图走一次只读会话，第 4 帧降低码率，第 7 帧释放旧解码器并请求独立帧，逐帧检查尺寸、颜色顺序和 ACK。使用模拟时钟，不测实时帧率。CI 的软件对照和模拟设备故障测试不计入硬件验收。
 
 以上测试不代替真实 GNOME、KDE、wlroots 的选择/拒绝/撤权操作，或 Windows / macOS 的系统权限、键位、缩放、锁屏测试。不要整体运行所有忽略用例，尤其不要在真实桌面执行 X11 测试。

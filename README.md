@@ -18,6 +18,8 @@ cargo add rainremote@=0.4.0-rc.1 --features desktop,h264,hwencode
 
 在源码仓库执行 `cargo run --locked --features jpeg --example consent`。它用同一份 Host 策略，分别走一次本地确认和一次预授权直连，完成 JPEG 编解码与呈现回执。只使用进程内画布，不接触实际桌面。见 [examples/consent.rs](examples/consent.rs)。
 
+想知道本机是否真的用上硬解？在本仓库运行 `cargo run --locked --features h264,hwdecode --example codec_probe -- h264 prefer-decode`。看每帧 `decoder` 后的 `hardware`，对应应用中成功显示后的 `client.platform().active_decoder()`。默认不启用硬解，和提供端是否硬编无关。见[硬件验收命令](docs/features.md#在目标机验证自动选择与回退)。
+
 ## 1. 创建两端
 
 同一桌面只创建一个 `Host`，连接间共享其克隆。**每条连接新建** `HostSession` 和 `Client`。在能同时充当两种角色的应用中，一律用**本机**的 `host.context()` 创建出站 Client。`verified_id` 是已认证的操作者，`verified_target` 是安全通道已验证的目标，不是用户填的名字。预授权只针对指定身份和范围。
@@ -169,7 +171,7 @@ fn poll<P: HostPlatform>(s: &mut HostSession<P>) -> Result<(), Error> {
 | `wayland` | Linux `NativeDesktop::portal`，XDG ScreenCast / RemoteDesktop + PipeWire | 只读只请求共享；控制要求额外键鼠授权。需要可用的系统 Portal，不能保证无人值守 |
 | `h264` / `h265` / `vp9` / `av1` | 可单选；`video` 开启四种。`GstEncoder` 默认软件编码，`GstViewer` 同步解码与显示 | GStreamer ≥ 1.20 SDK 和相应插件；显式选择 `new_with_encoder` 或 `portal_with_encoder` |
 | `hwencode`（0.4 候选版）| `EncodePolicy` 选择 H.264 / H.265 硬编优先或仅硬编，`active_encoder()` 报告实际输出插件 | 需另选 `h264` 或 `h265`；实机验收前使用默认软件路径 |
-| `hwdecode` | GPU 优先 / 仅 GPU，成功显示后 `active_decoder()` 返回实际选中的插件 | 需另选视频编码及安装驱动；不是硬编或零拷贝 |
+| `hwdecode` | `DecodePolicy::PreferHardware` 自动试解并允许同格式软解回退；`HardwareOnly` 禁止软解 | 需另选视频编码、安装插件和驱动；默认仍为 `Software` |
 | 移动 / Web | 核心和平台接口，可选 JPEG 查看端 | 系统投屏、输入许可、平台渲染与生命周期适配 |
 | 其他可选能力 | 协议和方向/状态/额度检查 | 音频、文件落盘、剪贴板、显示器管理等实际 OS 服务 |
 

@@ -1,5 +1,7 @@
 //! Exercise both approval paths using a private in-process stream and a synthetic canvas.
 //! No network listener, system capture, input device, credential, or GUI is required.
+mod common;
+use common::exchange;
 use rainremote::{
     Access, Capture, CaptureRequest, ClientStatus, ConsentDecision, ConsentMode, ConsentRequest,
     Endpoint, Error, Frame, Host, HostPlatform, Opening, Peer,
@@ -44,24 +46,6 @@ impl Capture for Canvas {
     }
 }
 
-// The in-memory channel is synchronous. In a real event loop use advance(delta) on
-// both endpoints and keep processing I/O even when the user has not answered.
-fn exchange(a: &mut dyn Endpoint, b: &mut dyn Endpoint) -> Result<(), Error> {
-    loop {
-        let mut idle = true;
-        while let Some(bytes) = a.next_chunk() {
-            b.receive(&bytes)?;
-            idle = false;
-        }
-        while let Some(bytes) = b.next_chunk() {
-            a.receive(&bytes)?;
-            idle = false;
-        }
-        if idle {
-            return Ok(());
-        }
-    }
-}
 fn main() -> Result<(), Error> {
     let authority = Host::new().with_consent(|r: &ConsentRequest| {
         if r.identity == "local-wall-display"

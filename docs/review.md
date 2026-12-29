@@ -134,7 +134,7 @@ Ok(Presentation::Presented(now.elapsed()))
 
 **回归**：`strict_hardware_policy_never_offers_software`、`real_media_failed_gpu_waits_for_keyframe_and_display_errors_are_final`、`rgb_rejects_wrong_dimensions_and_corrupt_buffers`、`native_codec_switch_preserves_negotiated_scope`。模拟设备故障只验恢复语义；真实驱动运行 `hardware_only_h264_on_device`，另测吞吐和尾延迟。未验收的环境保持 `Software` 或关闭该适配器。
 
-**编码端（0.4 候选版）**：`src/desktop/media/encoder.rs` 在产出有效帧后才设置 `active_encoder()`。与解码端不同，编码端握有完整的 RGB 输入，可在同一调用中重试同格式的其他插件并强制独立帧。`hardware_only_encoder_excludes_software_and_unsupported_formats` 验证严格模式；`real_media_encoder_retries_original_pixels_after_hardware_loss` 验证故障隔离和新解码器可解。硬编实际输出还需要目标机运行 `hardware_encode_h264_on_device` 或 `hardware_encode_h265_on_device`。
+**编码端（0.4 候选版）**：`src/desktop/media/encoder.rs` 在产出有效帧后才设置 `active_encoder()`。与解码端不同，编码端握有完整的 RGB 输入，可在同一调用中重试同格式的其他插件并强制独立帧。`hardware_only_encoder_excludes_software_and_unsupported_formats` 验证严格模式；`real_media_encoder_retries_original_pixels_after_hardware_loss` 验证故障隔离和新解码器可解。`real_media_encoder_restarts_only_after_a_failed_live_change` 注入误标为预测帧的参数集，验证热调与普通设备失败走不同的回退路径。这些用例使用软件管线；硬编实际输出还需要在目标机运行 [`codec_probe` 的 `strict-encode` 模式](features.md#在目标机验证自动选择与回退)。
 
 ### 10. Must fix：双角色桌面不能同时向外展示和向内采集（`src/context.rs`，`src/host.rs`，`src/client.rs`）
 

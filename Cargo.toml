@@ -8,7 +8,7 @@ description = "Embeddable, transport-independent remote desktop host and client 
 repository = "https://github.com/lib-x/rainremote"
 keywords = ["remote-desktop", "streaming", "protobuf", "cross-platform"]
 categories = ["network-programming", "multimedia::video"]
-include = ["src/**", "proto/**", "buf.yaml", "scripts/proto.sh", "scripts/portal-fixture.py", "build.rs", "examples/*.rs", "benches/*.rs", "tests/*.rs", "README.md", "LICENSE", "PORTING.md", "docs/*.md"]
+include = ["src/**", "proto/**", "buf.yaml", "scripts/proto.sh", "scripts/portal-fixture.py", "build.rs", "examples/**/*.rs", "benches/*.rs", "tests/*.rs", "README.md", "LICENSE", "PORTING.md", "docs/*.md"]
 
 [features]
 default = []
@@ -33,6 +33,10 @@ harness = false
 [[example]]
 name = "consent"
 required-features = ["jpeg"]
+
+[[example]]
+name = "codec_probe"
+required-features = ["gst"]
 
 [dependencies]
 prost = "0.14.6"

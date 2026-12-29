@@ -125,7 +125,7 @@ impl Settings {
         let name = backend.name;
         let options = match name {
             "x264enc" => format!(
-                "name=x264 bitrate={kbps} speed-preset=ultrafast tune=zerolatency threads=4 key-int-max={gop} byte-stream=true bframes=0"
+                "bitrate={kbps} speed-preset=ultrafast tune=zerolatency threads=4 key-int-max={gop} byte-stream=true bframes=0"
             ),
             "x265enc" => format!(
                 "bitrate={kbps} speed-preset=ultrafast tune=zerolatency key-int-max={gop} option-string=pools=none:frame-threads=1:repeat-headers=1"
@@ -162,35 +162,66 @@ impl Settings {
             _ => "",
         };
         Ok(format!(
-            "caps=\"video/x-raw,format=RGB,width={w},height={h},framerate={fps}/1\" ! videoconvert ! video/x-raw,format={raw} ! {name} {options}{parse} ! {}",
+            "caps=\"video/x-raw,format=RGB,width={w},height={h},framerate={fps}/1\" ! videoconvert ! video/x-raw,format={raw} ! {name} name=encoder {options}{parse} ! {}",
             wire(codec)?
         ))
     }
 }
 
-// Hardware random access must not depend on a previous encoder's parameter sets.
-// The parser produces Annex B with AU alignment. Accept IDR only after its headers.
-pub(super) fn independent(codec: Codec, data: &[u8]) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Picture {
+    Key,
+    Delta,
+}
+
+// The parser supplies Annex B access units. Check the first slice, not just
+// DELTA_UNIT: a driver can emit only headers or a non-IDR intra picture.
+// Stop at the first VCL header; decoding the payload is the viewer's job.
+pub(super) fn picture(codec: Codec, data: &[u8]) -> Option<Picture> {
+    let mut starts = data
+        .windows(3)
+        .enumerate()
+        .filter_map(|(i, bytes)| (bytes == [0, 0, 1]).then_some(i));
+    let first = starts.next()?;
+    if data[..first].iter().any(|&byte| byte != 0) {
+        return None;
+    }
     let mut headers = 0;
-    for nal in data.windows(4).filter(|w| w[..3] == [0, 0, 1]) {
-        match codec {
-            Codec::H264 => match nal[3] & 0x1f {
+    for i in std::iter::once(first).chain(starts) {
+        let (&head, rest) = data[i + 3..].split_first()?;
+        if head & 0x80 != 0 {
+            return None;
+        }
+        let payload = match codec {
+            Codec::H264 => rest,
+            Codec::H265 if rest.first()? & 7 != 0 => &rest[1..],
+            _ => return None,
+        };
+        // Reject a bare NAL header, including one followed by another prefix.
+        if matches!(payload, [] | [0] | [0, 0] | [0, 0, 0..=1, ..]) {
+            return None;
+        }
+        if codec == Codec::H264 {
+            match head & 0x1f {
                 7 => headers |= 1,
                 8 => headers |= 2,
-                1..=5 => return nal[3] & 0x1f == 5 && headers == 3,
+                5 => return (headers == 3).then_some(Picture::Key),
+                1..=4 => return Some(Picture::Delta),
                 _ => (),
-            },
-            Codec::H265 => match (nal[3] >> 1) & 0x3f {
+            }
+        } else {
+            match head >> 1 {
                 32 => headers |= 1,
                 33 => headers |= 2,
                 34 => headers |= 4,
-                n @ 0..=31 => return matches!(n, 19 | 20) && headers == 7,
+                19 | 20 => return (headers == 7).then_some(Picture::Key),
+                0..=9 => return Some(Picture::Delta),
+                10..=31 => return None,
                 _ => (),
-            },
-            _ => return false,
+            }
         }
     }
-    false
+    None
 }
 
 struct Stream {
@@ -215,7 +246,8 @@ impl Stream {
             kbps: settings.kbps,
             ..previous
         } == settings;
-        if self.backend.name != "x264enc" || !same_format || !self.pipeline.update_x264(rate, key) {
+        let live = self.backend.hardware || self.backend.name == "x264enc";
+        if !live || !same_format || !self.pipeline.update_encoder(rate, key) {
             return false;
         }
         self.settings = settings;
@@ -227,9 +259,11 @@ impl Stream {
         let buffer = output.buffer().ok_or(io::ErrorKind::InvalidData)?;
         let key = !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT);
         let data = buffer.map_readable().map_err(io::Error::other)?;
-        if (require_key && !key)
-            || (key && self.backend.hardware && !independent(self.settings.codec, &data))
-        {
+        let codec = self.settings.codec;
+        let check_au =
+            self.backend.hardware || (require_key && matches!(codec, Codec::H264 | Codec::H265));
+        let expected = if key { Picture::Key } else { Picture::Delta };
+        if (require_key && !key) || (check_au && picture(codec, &data) != Some(expected)) {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let frame = Frame {
@@ -413,14 +447,16 @@ impl GstEncoder {
             if unchanged && !backend.hardware {
                 return stream.frame(input, false);
             }
-            // Keep the original buffer until the current GPU or retuned x264 graph
+            // Keep the original buffer until the current GPU or retuned graph
             // delivers a valid AU. Cloning a GStreamer buffer shares pixel storage.
             if unchanged || stream.retune(settings, key) {
                 match stream.frame(input.clone(), key) {
                     Ok(frame) => return Ok(frame),
                     Err(e) => {
                         error = e;
-                        if backend.hardware {
+                        // A refused live change need not mean the device is lost.
+                        // Give it one cold start before excluding it for this session.
+                        if unchanged && backend.hardware {
                             self.failed.push(backend);
                         }
                     }

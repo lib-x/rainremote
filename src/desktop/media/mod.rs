@@ -63,13 +63,16 @@ fn media_caps(codec: Codec) -> io::Result<gst::Caps> {
 }
 
 /// Local decoder choice; never accept a plugin name from the wire.
+/// Enabling `hwdecode` makes hardware policies available, but the default
+/// stays software-only regardless of the remote encoder.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DecodePolicy {
     /// Do not try GPU backends.
     #[default]
     Software,
-    /// Try explicit GPU decoders first, then software at an independent frame.
+    /// Automatically try compatible local GPU plugins, then software at an
+    /// independent frame. Check [`GstViewer::active_decoder`] after presentation.
     #[cfg(feature = "hwdecode")]
     PreferHardware,
     /// Never try a software decoder (including JPEG). No suitable decoder is an error.

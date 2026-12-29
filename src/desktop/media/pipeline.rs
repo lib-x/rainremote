@@ -122,11 +122,11 @@ impl Transform {
         &self.pipeline.graph
     }
 
-    /// Only the named x264 element has a tested live update path. A plugin that
-    /// cannot honor the change must be replaced before the next input picture.
-    pub fn update_x264(&self, kbps: Option<u32>, keyframe: bool) -> bool {
+    /// Only for encoders with a kbit/s bitrate property. Unsupported live
+    /// changes fall back to a fresh graph before submitting the picture.
+    pub fn update_encoder(&self, kbps: Option<u32>, keyframe: bool) -> bool {
         use gst::glib::{ParamFlags, ParamSpecUInt};
-        let Some(encoder) = self.pipeline.graph.by_name("x264") else {
+        let Some(encoder) = self.pipeline.graph.by_name("encoder") else {
             return false;
         };
         if let Some(rate) = kbps {
