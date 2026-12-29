@@ -199,8 +199,15 @@ impl Video {
             max_size: self.size,
         };
         let period = Duration::from_nanos(1_000_000_000 / u64::from(q.fps));
+        // Carry timer rounding across both empty and successful polls. Counting only
+        // successful frames here lets intermittent sources spend the idle time twice.
+        let next_poll = s
+            .due
+            .max(s.poll_due)
+            .max(link.now.saturating_sub(period / 2))
+            .saturating_add(period);
         let Some((frame, refresh)) = s.poll(platform, request, link.now)? else {
-            s.poll_due = link.now.saturating_add(period);
+            s.poll_due = next_poll;
             return Ok(CaptureOutcome::NoFrame);
         };
         let reconfigure = s
@@ -254,11 +261,8 @@ impl Video {
         s.refreshes = s.refreshes.saturating_add(u64::from(refresh));
         s.encoded_bytes = s.encoded_bytes.saturating_add(bytes);
         s.keyframe = false;
-        // Keep the phase across timer rounding, but never build up missed frame credit.
-        s.due = s
-            .due
-            .max(link.now.saturating_sub(period / 2))
-            .saturating_add(period);
+        s.due = next_poll;
+        s.poll_due = Duration::ZERO;
         // One period of shared burst tolerance, with debt charged on actual encoded bytes.
         let cost = Duration::from_nanos((bits * 1_000_000_000).div_ceil(q.bitrate_bps.into()));
         self.next_send = self

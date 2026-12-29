@@ -1,16 +1,16 @@
 # rainremote
 
-[Rust API](https://docs.rs/rainremote) · [crate](https://crates.io/crates/rainremote) · [RRP v1 规范](proto/rainremote/v1/rainremote.proto) · [接入契约](docs/protocol.md) · [平台、编码与硬解](https://github.com/lib-x/rainremote/blob/v0.2.1/docs/features.md) · [设计审查](docs/review.md) · [迁移说明](PORTING.md)
+[Rust API](https://docs.rs/rainremote) · [crate](https://crates.io/crates/rainremote) · [RRP v1 规范](proto/rainremote/v1/rainremote.proto) · [接入契约](docs/protocol.md) · [平台、编码与硬解](https://github.com/lib-x/rainremote/blob/v0.3.0/docs/features.md) · [设计审查](docs/review.md) · [迁移说明](PORTING.md)
 
 可嵌入 Rust 程序的远程桌面 Host / Client SDK。应用提供安全连接、身份来源、UI 和平台实现；SDK 负责握手、授权状态机、控制互斥、输入校验、分帧、背压和视频自适应。不启动监听服务、不接管运行时，不与 RustDesk 线级互通。
 
 ```sh
 # 选一组。默认不链接桌面或 GStreamer。
-cargo add rainremote@0.2.1                               # 协议、会话和认证
-cargo add rainremote@0.2.1 --features desktop            # X11 / Windows / macOS + JPEG
-cargo add rainremote@0.2.1 --features wayland,h264       # Linux Portal + H.264 / JPEG
-cargo add rainremote@0.2.1 --features h264,hwdecode      # 可硬解的查看端，无需采集后端
-cargo add rainremote@0.2.1 --features desktop,wayland,video,hwdecode # 桌面全选
+cargo add rainremote@0.3.0                               # 协议、会话和认证
+cargo add rainremote@0.3.0 --features desktop            # X11 / Windows / macOS + JPEG
+cargo add rainremote@0.3.0 --features wayland,h264       # Linux Portal + H.264 / JPEG
+cargo add rainremote@0.3.0 --features h264,hwdecode      # 可硬解的查看端，无需采集后端
+cargo add rainremote@0.3.0 --features desktop,wayland,video,hwdecode # 桌面全选
 ```
 
 在源码仓库执行 `cargo run --locked --features jpeg --example consent`。它用同一份 Host 策略，分别走一次本地确认和一次预授权直连，完成 JPEG 编解码与呈现回执。只使用进程内画布，不接触实际桌面。见 [examples/consent.rs](examples/consent.rs)。
@@ -133,6 +133,30 @@ fn click<P: HostPlatform>(s: &mut HostSession<P>, id: ConsentId, choice: Consent
 - **平台**：`HostPlatform + Capture` 决定打开、采集、编码和清理；控制端需提供 `Input`。`ClientPlatform::present` 同步呈现或返回 `Deferred`，异步完成后调用 `Client::presented`。可选服务通过两端 `event` 和 `send` 接入。仅在已实现且允许时声明能力。
 - **高刷**：默认上限 8 Mbps、30 fps、每流 4 帧。示例：`Host::with_limits(Limits::new(40_000_000, 240, 32))?`，客户端设置 `max_fps: 240, max_in_flight: 32, max_bitrate_bps: 40_000_000`。80 ms RTT + 4 ms 呈现时至少需 21 帧在途；大窗口不是目标积压量。协议上限 480 fps，**不代表实际采集、编解码或显示帧率**。
 
+### 调度与交互选项
+
+```rust
+use rainremote::{CaptureOutcome, Error, Host, HostPlatform, HostSession, Limits, WindowPolicy};
+
+// 允许最多 16 帧在途，不强制填满。客户端也不能把上限设得过低。
+let host = Host::with_limits(Limits::new(8_000_000, 30, 16))?
+    .with_window_policy(WindowPolicy::Adaptive);
+
+fn poll<P: HostPlatform>(s: &mut HostSession<P>) -> Result<(), Error> {
+    let outcome = s.capture_status(0)?;
+    if outcome == CaptureOutcome::WindowFull {
+        let stats = s.stream_stats(0)?;
+        eprintln!("waiting for ACKs: {} outstanding", stats.in_flight);
+    }
+    Ok(())
+}
+# Ok::<(), Error>(())
+```
+
+- 只关心是否有新帧时继续用 `capture(0)`。`capture_status` 区分已排队、源无新帧、帧率节拍、码率限制、窗口已满和发送积压；二者都会尝试采集，不要为查状态再调一次。`stream_stats` 只读计数，不含画面。
+- 桌面静止较多时，在 `NativeDesktop` 上选 `.with_idle_policy(IdlePolicy::SkipUnchanged)`；JPEG 需要停下后再清晰一次时选 `IdlePolicy::RefreshJpeg`。代价是逐像素比较和额外一张 RGB 原图。见[配置说明](docs/features.md)。
+- 查看端可选 `client.with_pointer_coalescing(true)`，只保留同流、同 epoch、控制队尾尚未发送的连续绝对移动中的最后一点。需要完整轨迹（绘图、手写）时保留默认行为。
+
 | 组合 | 随库提供 | 仍需宿主实现或验证 |
 |---|---|---|
 | 默认 | 纯会话核心、Protobuf 类型、调度、校验、非阻塞适配器 | 加密、信令/中继、权限、事件循环 |
@@ -157,6 +181,7 @@ scripts/proto.sh check                   # 有历史版本可再传旧 .binpb �
 cargo fmt --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked --all-features
+cargo bench --locked --bench session     # 纯会话模拟，不访问桌面或网络
 ```
 
 不要整体运行 `--ignored`：X11 测试只在**全新隔离的 Xvfb** 运行，Portal 测试用专用脚本。上线前按[审查中的放行条件](docs/review.md)验证实际部署环境。
@@ -168,3 +193,7 @@ RRP v1 消息和分帧不变。`Capability` 新增 `HeartbeatEcho`，穷举 `mat
 ### 0.2.0 → 0.2.1
 
 无需迁移 API 或 RRP v1。重复发送相同的 `VideoPreference` 或只调整窗口不再强制关键帧；需要刷新时请发 `KeyframeRequest`，解码失步时用 `Client::resync`。网络压力和渲染积压分别判断是否持续。Wayland Portal 在只读和控制会话中均声明 `cursor_embedded = true`，查看端不要重复绘制光标。
+
+### 0.2.1 → 0.3.0
+
+RRP v1、MSRV、默认 feature 和 `capture()` 返回类型不变。空采集也按流限频；静止源仍需响应关键帧请求。`Capture::refresh_jpeg` 默认不补帧。自适应窗口、原生静止去重和移动合并都需显式开启。x264 在插件支持时原地调码率、请求独立帧，失败回退到重建。应用仍要持续推进时钟、收发 ACK 和处理撤权。

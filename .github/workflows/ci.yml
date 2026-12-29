@@ -89,6 +89,7 @@ jobs:
           cargo fmt --check
           cargo doc --locked --all-features --no-deps
           cargo test --locked
+          cargo test --locked --bench session
           cargo run --locked --features jpeg --example consent
           for feature in jpeg x11 native wayland gst h264 h265 vp9 av1 hwdecode h264,hwdecode; do
             cargo check --locked --features "$feature"

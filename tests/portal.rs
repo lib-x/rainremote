@@ -72,8 +72,8 @@ fn missing_portal_fails_closed_without_x11_fallback() {
 fn private_portal_roundtrip() {
     use rainremote::{
         Client, ConsentDecision, Endpoint, Error, Host,
-        desktop::{DecodePolicy, GstEncoder, GstViewer},
-        proto::{Key, PointerMove},
+        desktop::{DecodePolicy, GstEncoder, GstViewer, IdlePolicy},
+        proto::{Key, KeyframeRequest, PointerMove},
     };
     use std::{
         env, fs,
@@ -115,7 +115,8 @@ fn private_portal_roundtrip() {
     let host = Host::new();
     for read_only in [true, false] {
         let order = [Codec::H264];
-        let desktop = NativeDesktop::portal_with_encoder(|| true, GstEncoder::new(&order).unwrap());
+        let desktop = NativeDesktop::portal_with_encoder(|| true, GstEncoder::new(&order).unwrap())
+            .with_idle_policy(IdlePolicy::SkipUnchanged);
         let mut session = host.accept(Peer::new("fixture", Access::Control).unwrap(), desktop);
         let mut shown = 0;
         let viewer = GstViewer::new(&order, DecodePolicy::Software, |rgb| {
@@ -141,6 +142,13 @@ fn private_portal_roundtrip() {
         assert_eq!(client.ready().unwrap().read_only, read_only);
         assert!(client.ready().unwrap().cursor_embedded);
         assert_eq!(session.platform_mut().input().is_none(), read_only);
+        assert!(session.capture(0).unwrap());
+        pump(&mut session, &mut client);
+        session.advance(Duration::from_millis(100)).unwrap();
+        client.advance(Duration::from_millis(100)).unwrap();
+        assert!(!session.capture(0).unwrap());
+        client.send(KeyframeRequest::default()).unwrap();
+        pump(&mut session, &mut client);
         assert!(session.capture(0).unwrap());
         pump(&mut session, &mut client);
         if !read_only {
@@ -169,7 +177,7 @@ fn private_portal_roundtrip() {
         wait_for(|| !session.platform().authorized());
         assert!(matches!(session.capture(0), Err(Error::Denied)));
         drop(client);
-        assert_eq!(shown, 1);
+        assert_eq!(shown, 2);
         assert!(!host.fenced());
     }
 }

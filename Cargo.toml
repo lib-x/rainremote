@@ -1,6 +1,6 @@
 [package]
 name = "rainremote"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT"
@@ -8,7 +8,7 @@ description = "Embeddable, transport-independent remote desktop host and client 
 repository = "https://github.com/lib-x/rainremote"
 keywords = ["remote-desktop", "streaming", "protobuf", "cross-platform"]
 categories = ["network-programming", "multimedia::video"]
-include = ["src/**", "proto/**", "buf.yaml", "scripts/proto.sh", "scripts/portal-fixture.py", "build.rs", "examples/*.rs", "tests/*.rs", "README.md", "LICENSE", "PORTING.md", "docs/*.md"]
+include = ["src/**", "proto/**", "buf.yaml", "scripts/proto.sh", "scripts/portal-fixture.py", "build.rs", "examples/*.rs", "benches/*.rs", "tests/*.rs", "README.md", "LICENSE", "PORTING.md", "docs/*.md"]
 
 [features]
 default = []
@@ -24,6 +24,10 @@ vp9 = ["gst"]
 av1 = ["gst"]
 video = ["h264", "h265", "vp9", "av1"]
 hwdecode = ["gst"]
+
+[[bench]]
+name = "session"
+harness = false
 
 [[example]]
 name = "consent"

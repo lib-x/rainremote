@@ -25,16 +25,19 @@
 # #[cfg(all(feature="desktop",feature="h264",any(target_os="linux",target_os="windows",target_os="macos")))]
 # mod local {
 use rainremote::{Error, Host, HostSession, Peer, proto::Codec,
-    desktop::{GstEncoder, NativeDesktop}};
+    desktop::{GstEncoder, IdlePolicy, NativeDesktop}};
 
 fn attach<F: Fn() -> bool>(host: &Host, peer: Peer, live: F)
     -> Result<HostSession<NativeDesktop<F, GstEncoder>>, Error> {
     let encoder = GstEncoder::new(&[Codec::H264, Codec::Jpeg])?;
-    let desktop = NativeDesktop::new_with_encoder(live, encoder);
+    let desktop = NativeDesktop::new_with_encoder(live, encoder)
+        .with_idle_policy(IdlePolicy::SkipUnchanged);
     Ok(host.accept(peer, desktop))
 }
 # }
 ```
+
+`IdlePolicy::EverySample` 是默认值。`SkipUnchanged` 在缩放和编码之前比较原始 RGB，静止时仍有采集与比较成本。`RefreshJpeg` 在此基础上允许 JPEG 静止至少 350 ms 且该流无在途帧后，以质量值 +12（上限 95）补一帧，仍受共享码率限制。两种策略都不抑制首帧、格式变化或显式关键帧；都会多保留至多一张原图（3840×2160 RGB8 约 24 MiB），会话关闭时释放。不想保留额外图像时使用默认值。
 
 Linux Wayland 用 `NativeDesktop::portal(live)`（JPEG）或以下组合。先按 [README](../README.md) 处理本地 `pending_consent()`。然后在每次网络/定时器驱动之后检查 `portal_ready()`，只在有结果时 `resume()`；**有结果不代表用户同意**。
 
@@ -106,7 +109,7 @@ fn connect<F: FnMut(RgbImage) -> io::Result<()>>(local: &Host, verified_target: 
 
 需要 `appsrc`、`appsink` 和 `videoconvert`。硬解候选包括 D3D11/12、VA、V4L2 stateless、NVDEC、QSV、VideoToolbox `vtdec_hw`。用 `gst-inspect-1.0` 检查具体插件。注册、caps 匹配只是候选；驱动、格式、设备访问、可下载为系统内存的 RGB 输出和低延迟模式都需实测。库不安装驱动或提升权限。
 
-内置视频软件编码以 4:2:0 输出，缩放后每边至少 16 像素，奇数向下缩至偶数，实际最小/最大尺寸和帧率还受插件限制。参数变化或强制关键帧会重建编码管线。解码要求每个访问单元立即产生一张对应画面，无 B 帧重排；每次拉取样本最多等 750 ms（不含驱动初始化、回调或候选切换）。这是一条兼容性路径，不是零拷贝或高帧率保证。实机同时测输入到显示 p95/p99、帧间隔、内存、GPU 占用和丢帧，在弱网和冷启动下分别测。Host 和 Client 都要提高默认上限才能协商 120/240 fps。
+内置视频软件编码以 4:2:0 输出，缩放后每边至少 16 像素，奇数向下缩至偶数，实际最小/最大尺寸和帧率还受插件限制。H.264 在尺寸与 fps 不变时优先热调 `x264enc` 码率、用 `ForceKeyUnit` 请求带头信息的独立帧；插件不支持、请求失败或未得到要求的关键帧时重建一次。更换编码、尺寸、fps 或其他编码器的参数变更/强制关键帧仍重建。解码要求每个访问单元立即产生一张对应画面，无 B 帧重排；每次拉取样本最多等 750 ms（不含驱动初始化、回调或候选切换）。这是一条兼容性路径，不是零拷贝或高帧率保证。实机同时测输入到显示 p95/p99、帧间隔、内存、GPU 占用和丢帧，在弱网和冷启动下分别测。Host 和 Client 都要提高默认上限才能协商 120/240 fps。
 
 ```sh
 # Linux 合成帧软件往返、失去解码器与撤权，非物理 GPU 测试
