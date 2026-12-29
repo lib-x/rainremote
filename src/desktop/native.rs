@@ -83,6 +83,12 @@ impl<F: Fn() -> bool, E: RgbEncoder> NativeDesktop<F, E> {
             wheel: [0.; 2],
         }
     }
+    /// Inspect the session encoder, for example to report the last active plugin.
+    #[must_use]
+    pub fn encoder(&self) -> &E {
+        &self.encoder
+    }
+
     /// Choose duplicate suppression before opening a session. Both opt-in modes
     /// retain up to one additional full-size RGB image until close.
     #[must_use]

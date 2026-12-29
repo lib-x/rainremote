@@ -1,16 +1,19 @@
 # rainremote
 
-[Rust API](https://docs.rs/rainremote) · [crate](https://crates.io/crates/rainremote) · [RRP v1 规范](proto/rainremote/v1/rainremote.proto) · [接入契约](docs/protocol.md) · [平台、编码与硬解](https://github.com/lib-x/rainremote/blob/v0.3.1/docs/features.md) · [设计审查](docs/review.md) · [迁移说明](PORTING.md)
+[Rust API](https://docs.rs/rainremote) · [crate](https://crates.io/crates/rainremote) · [RRP v1 规范](proto/rainremote/v1/rainremote.proto) · [接入契约](docs/protocol.md) · [平台与硬件编解码](https://github.com/lib-x/rainremote/blob/v0.4.0-rc.1/docs/features.md) · [设计审查](docs/review.md) · [迁移说明](PORTING.md)
 
 可嵌入 Rust 程序的远程桌面 Host / Client SDK。应用提供安全连接、身份来源、UI 和平台实现；SDK 负责握手、授权状态机、控制互斥、输入校验、分帧、背压和视频自适应。不启动监听服务、不接管运行时，不与 RustDesk 线级互通。
 
 ```sh
-# 选一组。默认不链接桌面或 GStreamer。
+# 稳定版选一组。默认不链接桌面或 GStreamer。
 cargo add rainremote@0.3.1                               # 协议、会话和认证
 cargo add rainremote@0.3.1 --features desktop            # X11 / Windows / macOS + JPEG
 cargo add rainremote@0.3.1 --features wayland,h264       # Linux Portal + H.264 / JPEG
 cargo add rainremote@0.3.1 --features h264,hwdecode      # 可硬解的查看端，无需采集后端
-cargo add rainremote@0.3.1 --features desktop,wayland,video,hwdecode # 桌面全选
+cargo add rainremote@0.3.1 --features desktop,wayland,video,hwdecode # 稳定版桌面全选
+
+# 仅试用候选版：提供端可选 H.264 硬编，仍需显式设置 EncodePolicy
+cargo add rainremote@=0.4.0-rc.1 --features desktop,h264,hwencode
 ```
 
 在源码仓库执行 `cargo run --locked --features jpeg --example consent`。它用同一份 Host 策略，分别走一次本地确认和一次预授权直连，完成 JPEG 编解码与呈现回执。只使用进程内画布，不接触实际桌面。见 [examples/consent.rs](examples/consent.rs)。
@@ -164,7 +167,8 @@ fn poll<P: HostPlatform>(s: &mut HostSession<P>) -> Result<(), Error> {
 | `x11`（含于 `desktop`）| Linux X11 根窗口、XTEST 物理键鼠、滚轮 | 只用于 X11，拒绝 Wayland；不提供 Text 注入 |
 | `native`（含于 `desktop`）| Windows / macOS 主显示器、键鼠，使用 xcap 和 enigo | 实机检查屏幕录制、辅助功能、DPI、布局、锁屏 |
 | `wayland` | Linux `NativeDesktop::portal`，XDG ScreenCast / RemoteDesktop + PipeWire | 只读只请求共享；控制要求额外键鼠授权。需要可用的系统 Portal，不能保证无人值守 |
-| `h264` / `h265` / `vp9` / `av1` | 可单选；`video` 开启四种。`GstEncoder` 软件编码，`GstViewer` 同步解码与显示 | GStreamer ≥ 1.20 SDK 和相应插件；显式选择 `new_with_encoder` 或 `portal_with_encoder` |
+| `h264` / `h265` / `vp9` / `av1` | 可单选；`video` 开启四种。`GstEncoder` 默认软件编码，`GstViewer` 同步解码与显示 | GStreamer ≥ 1.20 SDK 和相应插件；显式选择 `new_with_encoder` 或 `portal_with_encoder` |
+| `hwencode`（0.4 候选版）| `EncodePolicy` 选择 H.264 / H.265 硬编优先或仅硬编，`active_encoder()` 报告实际输出插件 | 需另选 `h264` 或 `h265`；实机验收前使用默认软件路径 |
 | `hwdecode` | GPU 优先 / 仅 GPU，成功显示后 `active_decoder()` 返回实际选中的插件 | 需另选视频编码及安装驱动；不是硬编或零拷贝 |
 | 移动 / Web | 核心和平台接口，可选 JPEG 查看端 | 系统投屏、输入许可、平台渲染与生命周期适配 |
 | 其他可选能力 | 协议和方向/状态/额度检查 | 音频、文件落盘、剪贴板、显示器管理等实际 OS 服务 |
@@ -201,3 +205,7 @@ RRP v1、MSRV、默认 feature 和 `capture()` 返回类型不变。空采集也
 ### 0.3.0 → 0.3.1
 
 现有 `RgbEncoder` 不用改代码。采集端不再需要原图时可以调用 `encode_owned` 移交像素；默认实现借用原图调用 `encode`。内置 GStreamer 视频编码器在 RGB8 行已对齐时省去一次整帧复制；Portal 复用同尺寸的最新画面缓冲。默认策略、协议和权限不变。
+
+### 0.3.1 → 0.4.0-rc.1（预发布）
+
+只试软件编码无需迁移。`GstEncoder::new` 即使在 `--all-features` 也不会尝试 GPU。要试硬编，使用 `GstEncoder::with_policy` 并明确接受或禁止软件回退。硬编尚未通过物理 GPU 验收；先用[目标机合成帧测试](docs/features.md#插件限制和验收)确认驱动和插件兼容性。RRP v1、默认 feature、Rust 1.94 和授权要求不变。

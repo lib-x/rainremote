@@ -37,7 +37,7 @@ mod portal;
     feature = "gst",
     any(target_os = "linux", target_os = "windows", target_os = "macos")
 ))]
-pub use media::{DecodePolicy, DecoderInfo, GstEncoder, GstViewer};
+pub use media::{DecodePolicy, DecoderInfo, EncodePolicy, EncoderInfo, GstEncoder, GstViewer};
 
 /// A single-stream RGB8 encoder. Create a fresh instance per connection.
 pub trait RgbEncoder {

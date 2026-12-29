@@ -134,6 +134,10 @@ fn native_codec_switch_preserves_negotiated_scope() {
     assert!(h.capture(0).unwrap());
     sync(&mut h, &mut c);
     assert_ne!(c.platform().active_decoder().unwrap().name, "jpeg");
+    assert_eq!(
+        h.platform().encoder().active_encoder().unwrap().name,
+        "x264enc"
+    );
     for codec in [Codec::Jpeg, Codec::H264] {
         c.send(p::VideoPreference {
             decoders: vec![codec.into()],
@@ -154,9 +158,14 @@ fn native_codec_switch_preserves_negotiated_scope() {
             c.platform().active_decoder().unwrap().name == "jpeg",
             codec == Codec::Jpeg
         );
+        assert_eq!(
+            h.platform().encoder().active_encoder().unwrap().name == "jpeg",
+            codec == Codec::Jpeg
+        );
         assert!(c.ready().unwrap().read_only);
     }
     h.eof().unwrap();
+    assert!(h.platform().encoder().active_encoder().is_none());
     drop(c);
     assert_eq!(seen, [(640, 480), (320, 240), (320, 240)]);
 }

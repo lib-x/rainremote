@@ -1,7 +1,7 @@
 use super::*;
-use crate::{CaptureRequest, Quality};
+use crate::{CaptureRequest, Quality, desktop::RgbEncoder};
 
-fn request(codec: Codec, keyframe: bool) -> CaptureRequest {
+pub(super) fn request(codec: Codec, keyframe: bool) -> CaptureRequest {
     CaptureRequest {
         stream_id: 0,
         codec,
@@ -89,11 +89,15 @@ fn real_media_roundtrip() {
                 encoder.encode(request(codec, key), &image).unwrap()
             };
             assert_eq!(f.size.width, w);
+            assert!(!encoder.active_encoder().unwrap().hardware);
             if key || i == 4 {
                 assert!(f.key);
             }
             if f.key && matches!(codec, Codec::H264 | Codec::H265) {
-                assert!(f.data.starts_with(&[0, 0, 0, 1]) || f.data.starts_with(&[0, 0, 1]));
+                assert!(
+                    encoder::independent(codec, &f.data),
+                    "{codec:?} missing IDR or headers"
+                );
             }
             if codec == Codec::Vp9 {
                 assert!(!f.data.starts_with(b"DKIF"));
@@ -316,11 +320,11 @@ fn real_media_x264_retunes_and_resyncs_in_place() {
     let image = RgbImage::from_pixel(160, 96, image::Rgb([180, 64, 32]));
     let mut req = request(Codec::H264, true);
     assert!(encoder.encode(req, &image).unwrap().key);
-    let graph = encoder.current.as_ref().unwrap().1.graph().clone();
+    let graph = encoder.graph().clone();
     req.keyframe = false;
     req.quality.bitrate_bps = 900_000;
     let next = encoder.encode(req, &image).unwrap();
-    assert_eq!(encoder.current.as_ref().unwrap().1.graph(), &graph);
+    assert_eq!(encoder.graph(), &graph);
     assert!(!next.key);
     assert_eq!(
         graph.by_name("x264").unwrap().property::<u32>("bitrate"),
@@ -329,7 +333,7 @@ fn real_media_x264_retunes_and_resyncs_in_place() {
     req.keyframe = true;
     let key = encoder.encode(req, &image).unwrap();
     assert!(key.key);
-    assert_eq!(encoder.current.as_ref().unwrap().1.graph(), &graph);
+    assert_eq!(encoder.graph(), &graph);
     // A brand new decoder has no SPS/PPS or reference pictures from the old chain.
     let mut viewer = GstViewer::new(&[Codec::H264], DecodePolicy::Software, |_| Ok(())).unwrap();
     let config = VideoConfig {
@@ -357,11 +361,12 @@ fn real_media_x264_retunes_and_resyncs_in_place() {
     req.keyframe = false;
     req.quality.fps = 30;
     assert!(encoder.encode(req, &image).unwrap().key);
-    assert_ne!(encoder.current.as_ref().unwrap().1.graph(), &graph);
+    assert_ne!(encoder.graph(), &graph);
 }
 
 #[test]
 fn aligned_owned_rgb_reuses_pixels_but_never_sends_extra_storage() {
+    use super::encoder::rgb_input;
     use std::borrow::Cow;
     gst::init().unwrap();
     let image = RgbImage::from_raw(4, 2, (0..48).collect()).unwrap();
@@ -379,4 +384,119 @@ fn aligned_owned_rgb_reuses_pixels_but_never_sends_extra_storage() {
             &[1, 2, 3, 4, 5, 6, 0, 0, 7, 8, 9, 10, 11, 12, 0, 0]
         );
     }
+}
+
+#[test]
+fn encoder_reports_only_successful_output() {
+    let mut enc = GstEncoder::new(&[Codec::Jpeg]).unwrap();
+    assert_eq!(enc.active_encoder(), None);
+    let req = request(Codec::Jpeg, true);
+    enc.encode_owned(req, RgbImage::new(64, 32)).unwrap();
+    let info = enc.active_encoder().unwrap();
+    assert_eq!(info.name, "jpeg");
+    assert!(!info.hardware);
+    enc.reset();
+    assert_eq!(enc.active_encoder(), None);
+    enc.encode_owned(req, RgbImage::new(64, 32)).unwrap();
+    assert!(enc.encode(req, &RgbImage::default()).is_err());
+    assert_eq!(enc.active_encoder(), None);
+}
+
+#[cfg(feature = "hwencode")]
+#[test]
+fn hardware_only_encoder_excludes_software_and_unsupported_formats() {
+    for codec in [Codec::Jpeg, Codec::Vp9, Codec::Av1, Codec::Unspecified] {
+        let error = GstEncoder::with_policy(&[codec], EncodePolicy::HardwareOnly).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+    }
+    let enc = GstEncoder::with_policy(&[Codec::Jpeg], EncodePolicy::PreferHardware).unwrap();
+    assert_eq!(enc.encoders(), &[Codec::Jpeg]);
+    assert_eq!(enc.active_encoder(), None);
+}
+
+// An independent, fresh software viewer at resync catches missing headers or
+// references to an older graph. Only synthetic pictures, never a desktop.
+#[cfg(all(feature = "hwencode", any(feature = "h264", feature = "h265")))]
+fn probe_encoder(codec: Codec, policy: EncodePolicy) {
+    let mut encoder = GstEncoder::with_policy(&[codec], policy).unwrap();
+    let mut req = request(codec, true);
+    req.quality.fps = 30;
+    req.quality.bitrate_bps = 4_000_000;
+    let red = |seq: u64| if seq.is_multiple_of(2) { 180u8 } else { 60u8 };
+    let mut last = None;
+    for start in [1, 7] {
+        let mut expected = start;
+        let mut viewer = GstViewer::new(&[codec], DecodePolicy::Software, |image| {
+            assert_eq!(image.dimensions(), (1280, 720));
+            assert!(
+                image.get_pixel(100, 100)[0].abs_diff(red(expected)) < 25,
+                "wrong picture at {expected}"
+            );
+            expected += 1;
+            Ok(())
+        })
+        .unwrap();
+        for seq in start..start + 6 {
+            req.keyframe = seq == start;
+            if seq == 4 {
+                req.quality.bitrate_bps = 2_000_000;
+            }
+            let image = RgbImage::from_pixel(1280, 720, image::Rgb([red(seq), 90, 40]));
+            let frame = encoder.encode_owned(req, image).unwrap();
+            let info = encoder.active_encoder().unwrap();
+            if policy == EncodePolicy::HardwareOnly {
+                assert!(info.hardware);
+            }
+            if req.keyframe || last != Some(info) {
+                assert!(frame.key && encoder::independent(codec, &frame.data));
+                eprintln!("{codec:?} {policy:?} frame={seq} {info:?}");
+                last = Some(info);
+            }
+            let config = VideoConfig {
+                codec: codec.into(),
+                config_id: 1,
+                first_seq: start,
+                size: Some(frame.size),
+                ..Default::default()
+            };
+            let video = VideoFrame {
+                seq,
+                config_id: 1,
+                key: frame.key,
+                data: frame.data,
+                ..Default::default()
+            };
+            assert!(matches!(
+                viewer.present(&config, video).unwrap(),
+                Presentation::Presented(_)
+            ));
+        }
+        drop(viewer);
+        assert_eq!(expected, start + 6);
+    }
+}
+
+#[cfg(all(feature = "hwencode", any(feature = "h264", feature = "h265")))]
+#[test]
+#[ignore = "requires software encoders, parsers and decoders for enabled H.26x formats"]
+fn real_media_encoder_probe_software_control() {
+    for codec in [Codec::H264, Codec::H265] {
+        if enabled(codec) {
+            probe_encoder(codec, EncodePolicy::Software);
+        }
+    }
+}
+
+#[cfg(all(feature = "hwencode", feature = "h264"))]
+#[test]
+#[ignore = "target machine only: requires a real hardware H.264 encoder and software decoder"]
+fn hardware_encode_h264_on_device() {
+    probe_encoder(Codec::H264, EncodePolicy::HardwareOnly);
+}
+
+#[cfg(all(feature = "hwencode", feature = "h265"))]
+#[test]
+#[ignore = "target machine only: requires a real hardware H.265 encoder and software decoder"]
+fn hardware_encode_h265_on_device() {
+    probe_encoder(Codec::H265, EncodePolicy::HardwareOnly);
 }

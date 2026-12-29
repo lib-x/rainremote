@@ -122,7 +122,7 @@ if done.recv_timeout(INPUT_TIMEOUT).is_err() {
 
 **回归**：`unknown_input_fences_without_replay`、`failed_release_fences_all_clones`。没有收到回复时不能产生第二次写入。
 
-### 9. Must fix：插件存在不是已硬解，解码也不是已显示（`src/desktop/media/mod.rs:324,432,488`）
+### 9. Must fix：插件存在不是已硬解，解码也不是已显示（`src/desktop/media/mod.rs`）
 
 **依据**：DDIA 第 5、13 章；Rust API Guidelines `C-FEATURE`、`C-CUSTOM-TYPE`。**失败时序**：注册了插件但设备不支持 → 静默软件解码违反强制策略；或预测帧失去参考链后交给另一解码器，仍回 ACK 导致坏画面无法恢复。**修正**：明确 `DecodePolicy`，取编译、白名单与运行时插件交集；仅在独立帧尝试相同编码的候选，硬解失败的候选在本会话内不再选。显示错误不换解码器重画。成功点放到回调之后：
 
@@ -133,6 +133,8 @@ Ok(Presentation::Presented(now.elapsed()))
 ```
 
 **回归**：`strict_hardware_policy_never_offers_software`、`real_media_failed_gpu_waits_for_keyframe_and_display_errors_are_final`、`rgb_rejects_wrong_dimensions_and_corrupt_buffers`、`native_codec_switch_preserves_negotiated_scope`。模拟设备故障只验恢复语义；真实驱动运行 `hardware_only_h264_on_device`，另测吞吐和尾延迟。未验收的环境保持 `Software` 或关闭该适配器。
+
+**编码端（0.4 候选版）**：`src/desktop/media/encoder.rs` 在产出有效帧后才设置 `active_encoder()`。与解码端不同，编码端握有完整的 RGB 输入，可在同一调用中重试同格式的其他插件并强制独立帧。`hardware_only_encoder_excludes_software_and_unsupported_formats` 验证严格模式；`real_media_encoder_retries_original_pixels_after_hardware_loss` 验证故障隔离和新解码器可解。硬编实际输出还需要目标机运行 `hardware_encode_h264_on_device` 或 `hardware_encode_h265_on_device`。
 
 ### 10. Must fix：双角色桌面不能同时向外展示和向内采集（`src/context.rs`，`src/host.rs`，`src/client.rs`）
 

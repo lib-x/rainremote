@@ -91,7 +91,7 @@ jobs:
           cargo test --locked
           cargo test --locked --bench session
           cargo run --locked --features jpeg --example consent
-          for feature in jpeg x11 native wayland gst h264 h265 vp9 av1 hwdecode h264,hwdecode; do
+          for feature in jpeg x11 native wayland gst h264 h265 vp9 av1 hwdecode h264,hwdecode hwencode h264,hwencode h265,hwencode; do
             cargo check --locked --features "$feature"
           done
           cargo test --locked --all-features --lib real_media -- --ignored --nocapture
