@@ -2,7 +2,7 @@ use crate::{
     Error, Packet,
     adaptive::Adaptive,
     endpoint::{Link, micros},
-    platform::{Capture, CaptureRequest},
+    platform::{Capture, CaptureRequest, Frame},
     proto::{Codec, FrameAck, Size, VideoConfig, VideoFrame},
     validation,
     wire::SentFrame,
@@ -37,6 +37,8 @@ pub struct StreamStats {
     pub queued: u64,
     /// Independently decodable frames queued (all frames for JPEG).
     pub keyframes: u64,
+    /// Idle JPEG re-encodes included in `queued` and `keyframes`.
+    pub refreshes: u64,
     /// Encoded payload bytes queued, excluding protocol and transport overhead.
     pub encoded_bytes: u64,
     /// Frames queued but not yet cumulatively acknowledged or discarded.
@@ -53,16 +55,39 @@ struct Stream {
     keyframe: bool,
     due: Duration,
     poll_due: Duration,
+    refresh_due: Option<Duration>,
     polls: u64,
     keyframes: u64,
+    refreshes: u64,
     encoded_bytes: u64,
 }
 
 impl Stream {
     fn request_key(&mut self) {
         self.keyframe = true;
+        self.refresh_due = None;
         // Wake an idle source, without borrowing frame or byte credit.
         self.poll_due = Duration::ZERO;
+    }
+
+    fn poll(
+        &mut self,
+        platform: &mut dyn Capture,
+        mut request: CaptureRequest,
+        now: Duration,
+    ) -> Result<Option<(Frame, bool)>, Error> {
+        self.polls = self.polls.saturating_add(1);
+        if let Some(frame) = platform.capture(request)? {
+            self.refresh_due = (request.codec == Codec::Jpeg)
+                .then(|| now.saturating_add(Duration::from_millis(350)));
+            return Ok(Some((frame, false)));
+        }
+        if self.seq == self.retired && self.refresh_due.is_some_and(|due| now >= due) {
+            self.refresh_due = None;
+            request.quality.jpeg_quality = (request.quality.jpeg_quality + 12).min(95);
+            return Ok(platform.refresh_jpeg(request)?.map(|frame| (frame, true)));
+        }
+        Ok(None)
     }
 
     fn retire(&mut self, seq: u64) -> Result<Option<Duration>, Error> {
@@ -97,6 +122,7 @@ impl Video {
             polls: s.polls,
             queued: s.seq,
             keyframes: s.keyframes,
+            refreshes: s.refreshes,
             encoded_bytes: s.encoded_bytes,
             in_flight: s.seq - s.retired,
         }
@@ -173,8 +199,7 @@ impl Video {
             max_size: self.size,
         };
         let period = Duration::from_nanos(1_000_000_000 / u64::from(q.fps));
-        s.polls = s.polls.saturating_add(1);
-        let Some(frame) = platform.capture(request)? else {
+        let Some((frame, refresh)) = s.poll(platform, request, link.now)? else {
             s.poll_due = link.now.saturating_add(period);
             return Ok(CaptureOutcome::NoFrame);
         };
@@ -183,6 +208,7 @@ impl Video {
             .is_none_or(|c| c.size != Some(frame.size) || c.codec() != self.codec);
         if !validation::size(&frame.size)
             || frame.data.is_empty()
+            || (refresh && reconfigure)
             || (keyframe || reconfigure || self.codec == Codec::Jpeg) && !frame.key
             || self
                 .size
@@ -220,11 +246,12 @@ impl Video {
             pts_us: micros(link.now),
             key: frame.key,
             data: frame.data,
-            refresh: false,
+            refresh,
         });
         link.tx.push(packet, Some(SentFrame { stream, seq }))?;
         s.seq = seq;
         s.keyframes = s.keyframes.saturating_add(u64::from(frame.key));
+        s.refreshes = s.refreshes.saturating_add(u64::from(refresh));
         s.encoded_bytes = s.encoded_bytes.saturating_add(bytes);
         s.keyframe = false;
         // Keep the phase across timer rounding, but never build up missed frame credit.

@@ -60,6 +60,7 @@ fn pump(a: &mut dyn Endpoint, b: &mut dyn Endpoint) {
 #[derive(Default)]
 struct Desktop {
     still: bool,
+    refresh_quality: Option<u8>,
     opened: usize,
     closed: usize,
     released: usize,
@@ -83,6 +84,17 @@ impl Capture for Desktop {
             size: r.max_size.unwrap_or_else(size),
             key: r.keyframe || r.codec == Codec::Jpeg,
             data: vec![0; self.bytes.max(1)],
+        }))
+    }
+
+    fn refresh_jpeg(&mut self, request: CaptureRequest) -> io::Result<Option<Frame>> {
+        assert!(self.still);
+        assert_eq!(request.codec, Codec::Jpeg);
+        self.refresh_quality = Some(request.quality.jpeg_quality);
+        Ok(Some(Frame {
+            size: size(),
+            key: true,
+            data: vec![1; 128],
         }))
     }
 }
@@ -2026,4 +2038,39 @@ fn replacing_a_move_needs_no_extra_control_slot() {
         c.send(key(desktop_epoch)),
         Err(Error::ControlFull)
     ));
+}
+
+#[test]
+fn idle_jpeg_refresh_waits_for_ack_and_runs_once_per_picture() {
+    let (mut h, mut c) = pair(&direct());
+    c.send(p::VideoPreference {
+        decoders: vec![Codec::Jpeg.into()],
+        ..Default::default()
+    })
+    .unwrap();
+    pump(&mut c, &mut h);
+    c.platform_mut().outcome = Some(Presentation::Deferred);
+    assert!(h.capture(0).unwrap());
+    pump(&mut h, &mut c);
+    h.platform_mut().still = true;
+    h.advance(400 * MS).unwrap();
+    assert_eq!(h.capture_status(0).unwrap(), CaptureOutcome::NoFrame);
+    assert_eq!(h.platform().refresh_quality, None);
+    c.presented(0, 1, MS).unwrap();
+    pump(&mut c, &mut h);
+    c.platform_mut().outcome = None;
+    h.advance(40 * MS).unwrap();
+    assert!(h.capture(0).unwrap());
+    pump(&mut h, &mut c);
+    assert!(h.platform().refresh_quality.unwrap() > h.quality().jpeg_quality);
+    assert!(c.platform().frames[1].1.refresh);
+    assert_eq!(h.stream_stats(0).unwrap().encoded_bytes, 129);
+    h.advance(400 * MS).unwrap();
+    assert!(!h.capture(0).unwrap());
+    c.send(p::KeyframeRequest::default()).unwrap();
+    pump(&mut c, &mut h);
+    assert!(h.capture(0).unwrap());
+    pump(&mut h, &mut c);
+    assert!(!c.platform().frames[2].1.refresh);
+    assert_eq!(h.stream_stats(0).unwrap().refreshes, 1);
 }

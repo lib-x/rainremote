@@ -122,7 +122,8 @@ fn native_codec_switch_preserves_negotiated_scope() {
     };
     let mut h = Host::new().accept(
         Peer::new("xvfb", Access::View).unwrap(),
-        NativeDesktop::new_with_encoder(|| true, GstEncoder::new(&order).unwrap()),
+        NativeDesktop::new_with_encoder(|| true, GstEncoder::new(&order).unwrap())
+            .with_idle_policy(desktop::IdlePolicy::SkipUnchanged),
     );
     let mut c = Client::new(viewer, req).unwrap();
     sync(&mut h, &mut c);
@@ -158,4 +159,52 @@ fn native_codec_switch_preserves_negotiated_scope() {
     h.eof().unwrap();
     drop(c);
     assert_eq!(seen, [(640, 480), (320, 240), (320, 240)]);
+}
+
+#[cfg(all(feature = "x11", target_os = "linux"))]
+#[test]
+#[ignore = "requires a disposable Xvfb server; never target a real desktop"]
+fn native_idle_policy_suppresses_duplicates_but_allows_one_jpeg_refresh() {
+    use desktop::{IdlePolicy, NativeDesktop};
+    use std::time::Duration;
+    assert_eq!(std::env::var("RAINREMOTE_XVFB").as_deref(), Ok("1"));
+    for policy in [IdlePolicy::SkipUnchanged, IdlePolicy::RefreshJpeg] {
+        let mut h = Host::new().accept(
+            Peer::new("xvfb", Access::View).unwrap(),
+            NativeDesktop::new(|| true).with_idle_policy(policy),
+        );
+        let mut c = Client::new(
+            JpegViewer::new(|_| Ok(())),
+            p::OpenSession {
+                read_only: true,
+                decoders: vec![Codec::Jpeg.into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        sync(&mut h, &mut c);
+        let id = h.pending_consent().unwrap().id.clone();
+        h.respond(&id, ConsentDecision::Allow).unwrap();
+        sync(&mut h, &mut c);
+        assert!(h.capture(0).unwrap());
+        sync(&mut h, &mut c);
+        for elapsed in [100, 260, 500] {
+            h.advance(Duration::from_millis(elapsed)).unwrap();
+            c.advance(Duration::from_millis(elapsed)).unwrap();
+            assert_eq!(
+                h.capture(0).unwrap(),
+                elapsed == 260 && policy == IdlePolicy::RefreshJpeg
+            );
+            sync(&mut h, &mut c);
+        }
+        c.send(p::KeyframeRequest::default()).unwrap();
+        sync(&mut h, &mut c);
+        assert!(h.capture(0).unwrap());
+        sync(&mut h, &mut c);
+        assert_eq!(
+            h.stream_stats(0).unwrap().refreshes,
+            u64::from(policy == IdlePolicy::RefreshJpeg)
+        );
+        h.eof().unwrap();
+    }
 }

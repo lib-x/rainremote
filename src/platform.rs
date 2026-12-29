@@ -120,6 +120,18 @@ pub trait Capture {
     /// # Errors
     /// Fail closed if permission was lost or the backend cannot encode this stream.
     fn capture(&mut self, request: CaptureRequest) -> io::Result<Option<Frame>>;
+
+    /// Optionally re-encode the last unchanged JPEG picture at the supplied higher
+    /// quality. Called only after [`Self::capture`] returned `None`, at most once
+    /// per picture after 350 ms without a new frame and with no outstanding ACKs.
+    /// The default does not retain or refresh images. Return `None` when unsure
+    /// whether the source is unchanged. Never reuse pixels across sessions.
+    ///
+    /// # Errors
+    /// Fail closed on loss of permission or an encoding error, as for [`Self::capture`].
+    fn refresh_jpeg(&mut self, _request: CaptureRequest) -> io::Result<Option<Frame>> {
+        Ok(None)
+    }
 }
 
 /// A session-owned input injector. Never use it to bypass an OS secure desktop.

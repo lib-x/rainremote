@@ -19,7 +19,7 @@ mod native;
     all(target_os = "linux", any(feature = "x11", feature = "wayland")),
     all(feature = "native", any(target_os = "windows", target_os = "macos"))
 ))]
-pub use native::NativeDesktop;
+pub use native::{IdlePolicy, NativeDesktop};
 #[cfg(all(
     feature = "gst",
     any(target_os = "linux", target_os = "windows", target_os = "macos")

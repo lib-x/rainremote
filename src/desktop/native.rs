@@ -1,10 +1,23 @@
 use super::{JpegEncoder, RgbEncoder};
 use crate::{
     Capture, CaptureRequest, Frame, HostPlatform, Input, Opening, Packet, Peer,
-    proto::{DesktopMode, OpenSession, SessionReady},
+    proto::{Codec, DesktopMode, OpenSession, SessionReady},
 };
 use image::imageops;
 use std::{borrow::Cow, fmt, io};
+
+/// Native capture behavior when consecutive RGB pictures are identical.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum IdlePolicy {
+    /// Encode every new backend sample without keeping an additional image.
+    #[default]
+    EverySample,
+    /// Compare pixels before resizing or encoding; retain one source image.
+    SkipUnchanged,
+    /// Like `SkipUnchanged`, plus one higher-quality JPEG after the picture settles.
+    RefreshJpeg,
+}
 
 /// A consent-gated physical desktop. Supply a live local authorization and unlocked-session
 /// check. The embedding application must revoke on lock/session switch. Do not run on
@@ -13,6 +26,8 @@ pub struct NativeDesktop<F, E = JpegEncoder> {
     authorized: F,
     backend: Backend,
     encoder: E,
+    idle: IdlePolicy,
+    previous: Option<(CaptureRequest, super::RgbImage)>,
     control: bool,
     held: Vec<Switch>,
     wheel: [f64; 2],
@@ -60,12 +75,23 @@ impl<F: Fn() -> bool, E: RgbEncoder> NativeDesktop<F, E> {
         Self {
             authorized,
             encoder,
+            idle: IdlePolicy::default(),
+            previous: None,
             backend,
             control: false,
             held: Vec::new(),
             wheel: [0.; 2],
         }
     }
+    /// Choose duplicate suppression before opening a session. Both opt-in modes
+    /// retain up to one additional full-size RGB image until close.
+    #[must_use]
+    pub fn with_idle_policy(mut self, policy: IdlePolicy) -> Self {
+        self.idle = policy;
+        self.previous = None;
+        self
+    }
+
     /// Like `new`, with a per-session encoder and an explicit codec offer.
     #[cfg(any(feature = "x11", not(target_os = "linux")))]
     pub fn new_with_encoder(authorized: F, encoder: E) -> Self {
@@ -180,6 +206,7 @@ impl<F: Fn() -> bool, E: RgbEncoder> HostPlatform for NativeDesktop<F, E> {
         // HostSession already tried release_all. Never retry ambiguous OS effects.
         let released = self.held.is_empty();
         self.control = false;
+        self.previous = None;
         self.encoder.reset();
         match &mut self.backend {
             #[cfg(any(feature = "x11", not(target_os = "linux")))]
@@ -201,6 +228,14 @@ impl<F: Fn() -> bool, E: RgbEncoder> Capture for NativeDesktop<F, E> {
         if request.stream_id != 0 || !self.encoder.encoders().contains(&request.codec) {
             return Err(io::ErrorKind::Unsupported.into());
         }
+        let redraw = request.keyframe
+            || self.previous.as_ref().is_some_and(|(last, _)| {
+                request.codec != last.codec
+                    || request.max_size != last.max_size
+                    || request.quality.scale_percent != last.quality.scale_percent
+                    || (request.codec == Codec::Jpeg
+                        && request.quality.jpeg_quality != last.quality.jpeg_quality)
+            });
         let image: Cow<'_, super::RgbImage> = match &mut self.backend {
             #[cfg(any(feature = "x11", not(target_os = "linux")))]
             Backend::Local(screen) => Cow::Owned(
@@ -211,34 +246,67 @@ impl<F: Fn() -> bool, E: RgbEncoder> Capture for NativeDesktop<F, E> {
             ),
             #[cfg(all(feature = "wayland", target_os = "linux"))]
             Backend::Portal(portal) => {
-                let Some(rgb) = portal.capture(request.keyframe)? else {
+                let Some(rgb) = portal.capture(redraw)? else {
                     return Ok(None);
                 };
                 Cow::Borrowed(rgb)
             }
         };
-        let (w, h) = image.dimensions();
-        if w == 0 || h == 0 || w > 8192 || h > 8192 {
-            return Err(io::ErrorKind::InvalidData.into());
+        if !redraw
+            && self
+                .previous
+                .as_ref()
+                .is_some_and(|(_, pixels)| pixels == &*image)
+        {
+            return Ok(None);
         }
-        let mut factor = f64::from(request.quality.scale_percent) / 100.;
-        if let Some(limit) = request.max_size {
-            factor = factor
-                .min(f64::from(limit.width) / f64::from(w))
-                .min(f64::from(limit.height) / f64::from(h));
+        let frame = encode_scaled(&mut self.encoder, request, &image)?;
+        if self.idle != IdlePolicy::EverySample {
+            self.previous = Some((request, image.into_owned()));
         }
-        let fit = |d| ((f64::from(d) * factor).floor() as u32).max(1);
-        let image = if factor < 1. {
-            Cow::Owned(imageops::resize(
-                &*image,
-                fit(w),
-                fit(h),
-                imageops::FilterType::Triangle,
-            ))
-        } else {
-            image
-        };
-        self.encoder.encode(request, &image).map(Some)
+        Ok(Some(frame))
+    }
+
+    fn refresh_jpeg(&mut self, request: CaptureRequest) -> io::Result<Option<Frame>> {
+        if !self.authorized() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        if self.idle == IdlePolicy::RefreshJpeg
+            && let Some((last, image)) = &self.previous
+            && last.codec == Codec::Jpeg
+            && request.codec == Codec::Jpeg
+            && request.stream_id == 0
+            && request.max_size == last.max_size
+            && request.quality.scale_percent == last.quality.scale_percent
+            && request.quality.jpeg_quality > last.quality.jpeg_quality
+        {
+            return encode_scaled(&mut self.encoder, request, image).map(Some);
+        }
+        Ok(None)
+    }
+}
+
+fn encode_scaled(
+    encoder: &mut impl RgbEncoder,
+    request: CaptureRequest,
+    image: &super::RgbImage,
+) -> io::Result<Frame> {
+    let (w, h) = image.dimensions();
+    if w == 0 || h == 0 || w > 8192 || h > 8192 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut factor = f64::from(request.quality.scale_percent) / 100.;
+    if let Some(limit) = request.max_size {
+        factor = factor
+            .min(f64::from(limit.width) / f64::from(w))
+            .min(f64::from(limit.height) / f64::from(h));
+    }
+    let fit = |d| ((f64::from(d) * factor).floor() as u32).max(1);
+    if factor < 1. {
+        let scaled = imageops::resize(image, fit(w), fit(h), imageops::FilterType::Triangle);
+        encoder.encode(request, &scaled)
+    } else {
+        encoder.encode(request, image)
     }
 }
 impl<F: Fn() -> bool, E: RgbEncoder> Input for NativeDesktop<F, E> {
