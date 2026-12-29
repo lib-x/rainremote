@@ -59,6 +59,7 @@ fn pump(a: &mut dyn Endpoint, b: &mut dyn Endpoint) {
 }
 #[derive(Default)]
 struct Desktop {
+    still: bool,
     opened: usize,
     closed: usize,
     released: usize,
@@ -75,6 +76,9 @@ struct Desktop {
 impl Capture for Desktop {
     fn capture(&mut self, r: CaptureRequest) -> io::Result<Option<Frame>> {
         self.frames.push(r);
+        if self.still && !r.keyframe {
+            return Ok(None);
+        }
         Ok(Some(Frame {
             size: r.max_size.unwrap_or_else(size),
             key: r.keyframe || r.codec == Codec::Jpeg,
@@ -1869,4 +1873,157 @@ fn heartbeat_echo_is_not_a_permission_and_only_new_acks_measure_rtt() {
         ));
         assert_eq!(h.platform().released, 1);
     }
+}
+
+#[test]
+fn empty_polls_follow_the_stream_clock_but_resync_can_wake_it() {
+    let (mut h, mut c) = pair(&direct());
+    assert_eq!(h.capture_status(0).unwrap(), CaptureOutcome::Queued);
+    pump(&mut h, &mut c);
+    h.platform_mut().still = true;
+    for _ in 1..1000 {
+        h.advance(MS).unwrap();
+        c.advance(MS).unwrap();
+        assert!(matches!(
+            h.capture_status(0).unwrap(),
+            CaptureOutcome::FramePaced | CaptureOutcome::NoFrame
+        ));
+    }
+    let stats = h.stream_stats(0).unwrap();
+    assert_eq!(stats.polls, 30);
+    assert_eq!(
+        (
+            stats.queued,
+            stats.keyframes,
+            stats.encoded_bytes,
+            stats.in_flight
+        ),
+        (1, 1, 1, 0)
+    );
+    assert_eq!(stats.polls as usize, h.platform().frames.len());
+    assert_eq!(h.capture_status(0).unwrap(), CaptureOutcome::FramePaced);
+    c.send(p::KeyframeRequest::default()).unwrap();
+    pump(&mut c, &mut h);
+    assert!(h.capture(0).unwrap());
+    assert_eq!(h.stream_stats(0).unwrap().in_flight, 1);
+    assert!(h.stream_stats(4).is_err());
+}
+
+#[test]
+fn capture_status_separates_bitrate_from_ack_and_frame_pacing() {
+    let host = Host::with_limits(Limits::new(8_000_000, 30, 1))
+        .unwrap()
+        .with_consent(ConsentMode::Unattended);
+    let (mut h, mut c) = pair(&host);
+    h.platform_mut().bytes = 100_000;
+    assert!(h.capture(0).unwrap());
+    assert_eq!(h.capture_status(0).unwrap(), CaptureOutcome::WindowFull);
+    pump(&mut h, &mut c);
+    h.advance(40 * MS).unwrap();
+    assert_eq!(h.capture_status(0).unwrap(), CaptureOutcome::BitrateLimited);
+    h.advance(60 * MS).unwrap();
+    assert_eq!(h.capture_status(0).unwrap(), CaptureOutcome::Queued);
+    assert_eq!(h.stream_stats(0).unwrap().encoded_bytes, 200_000);
+    assert_eq!(h.stream_stats(0).unwrap().polls, 2);
+}
+
+#[test]
+fn adaptive_window_uses_one_turnaround_and_respects_all_caps() {
+    let host = Host::with_limits(Limits::new(8_000_000, 30, 16))
+        .unwrap()
+        .with_window_policy(WindowPolicy::Adaptive)
+        .with_consent(ConsentMode::Unattended);
+    let (mut h, mut c) = pair(&host);
+    assert_eq!(h.quality().window, 4);
+    c.send(p::NetworkFeedback {
+        report_id: 1,
+        rtt_us: Some(240_000),
+        ..Default::default()
+    })
+    .unwrap();
+    pump(&mut c, &mut h);
+    assert_eq!(h.quality().window, 8);
+    assert!(h.capture(0).unwrap());
+    transfer(&mut h, &mut c).unwrap();
+    h.advance(240 * MS).unwrap();
+    pump(&mut c, &mut h);
+    assert_eq!(h.quality().window, 8);
+    for (strategy, expected) in [
+        (p::Strategy::Smooth, 6),
+        (p::Strategy::LowLatency, 2),
+        (p::Strategy::DataSaver, 2),
+    ] {
+        c.send(p::VideoPreference {
+            max_in_flight: 6,
+            strategy: strategy.into(),
+            ..Default::default()
+        })
+        .unwrap();
+        pump(&mut c, &mut h);
+        assert_eq!(h.quality().window, expected);
+    }
+}
+
+#[test]
+fn pointer_coalescing_only_replaces_adjacent_unsent_moves_of_one_stream() {
+    for enabled in [false, true] {
+        let (mut h, c) = pair(&direct());
+        let mut c = c.with_pointer_coalescing(enabled);
+        let epoch = c.ready().unwrap().desktop_epoch;
+        let position = |stream_id, x| p::PointerMove {
+            stream_id,
+            x,
+            y: 0.5,
+            desktop_epoch: epoch,
+        };
+        for n in 1..=500 {
+            c.send(position(0, f64::from(n) / 500.)).unwrap();
+        }
+        assert!(
+            c.send(p::PointerMove {
+                desktop_epoch: epoch.wrapping_add(1),
+                ..position(0, 0.)
+            })
+            .is_err()
+        );
+        c.send(key(epoch)).unwrap();
+        c.send(position(0, 0.3)).unwrap();
+        c.send(position(1, 0.7)).unwrap();
+        c.send(position(0, 0.1)).unwrap();
+        let count = transfer(&mut c, &mut h).unwrap();
+        assert_eq!(count, if enabled { 5 } else { 504 });
+        let inputs = &h.platform().inputs;
+        assert_eq!(
+            &inputs[count - 5..],
+            &[
+                Packet::from(position(0, 1.)),
+                key(epoch).into(),
+                position(0, 0.3).into(),
+                position(1, 0.7).into(),
+                position(0, 0.1).into(),
+            ]
+        );
+    }
+}
+
+#[test]
+fn replacing_a_move_needs_no_extra_control_slot() {
+    let (_h, c) = pair(&direct());
+    let mut c = c.with_pointer_coalescing(true);
+    let desktop_epoch = c.ready().unwrap().desktop_epoch;
+    for _ in 0..1023 {
+        c.send(key(desktop_epoch)).unwrap();
+    }
+    for x in [0., 1., 0., 0.5] {
+        c.send(p::PointerMove {
+            desktop_epoch,
+            x,
+            ..Default::default()
+        })
+        .unwrap();
+    }
+    assert!(matches!(
+        c.send(key(desktop_epoch)),
+        Err(Error::ControlFull)
+    ));
 }

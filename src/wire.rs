@@ -1,5 +1,9 @@
 //! Incremental framing, with independent partial messages for interleaved lanes.
-use crate::{Error, Packet, proto::MessageType};
+use crate::{
+    Error, Packet,
+    proto::{MessageType, PointerMove},
+};
+use prost::Message;
 use std::{collections::VecDeque, mem, time::Duration};
 use zeroize::Zeroize;
 
@@ -158,6 +162,7 @@ pub(crate) struct Outbox {
     prefaced: bool,
     queues: [VecDeque<Pending>; 4],
     buffered: usize,
+    trailing_motion: Option<(u64, u32)>,
 }
 
 impl Outbox {
@@ -166,6 +171,7 @@ impl Outbox {
             q.clear();
         }
         self.buffered = 0;
+        self.trailing_motion = None;
     }
 
     /// A receipt cannot refer to a message still queued here, even its last fragment.
@@ -202,8 +208,32 @@ impl Outbox {
         Ok(lane)
     }
 
+    /// Only the tail of the control lane is eligible, before any of it has been sent.
+    pub fn replace_motion(&mut self, position: &PointerMove) -> bool {
+        if self.trailing_motion != Some((position.desktop_epoch, position.stream_id)) {
+            return false;
+        }
+        let Some(last) = self.queues[0].back_mut() else {
+            return false;
+        };
+        let buffered = self.buffered - last.bytes.len() + position.encoded_len();
+        if last.pos != 0 || buffered > MAX_BUFFER {
+            return false;
+        }
+        last.bytes.clear();
+        position.encode_raw(&mut last.bytes);
+        self.buffered = buffered;
+        true
+    }
+
     pub fn push(&mut self, packet: Packet, sent: Option<SentFrame>) -> Result<(), Error> {
         let lane = self.capacity(&packet)?;
+        if lane == 0 {
+            self.trailing_motion = match &packet {
+                Packet::PointerMove(p) => Some((p.desktop_epoch, p.stream_id)),
+                _ => None,
+            };
+        }
         let queue = &mut self.queues[lane];
         if lane == 1 && queue.len() == 16 {
             // Never discard the tail of a message already on the wire.

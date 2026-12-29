@@ -67,6 +67,7 @@ pub struct Client<P: ClientPlatform> {
     audio: bool,
     microphone: bool,
     mirror: bool,
+    coalesce_pointer: bool,
     cleaned: bool,
 }
 
@@ -161,9 +162,19 @@ impl<P: ClientPlatform> Client<P> {
             audio: false,
             microphone: false,
             mirror: false,
+            coalesce_pointer: false,
             cleaned: false,
         })
     }
+    /// Opt in to replacing the last unsent absolute pointer move with the newest
+    /// position on the same stream and epoch. Any intervening control packet is a
+    /// barrier. Leave disabled (the default) when the full pointer path matters.
+    #[must_use]
+    pub fn with_pointer_coalescing(mut self, enabled: bool) -> Self {
+        self.coalesce_pointer = enabled;
+        self
+    }
+
     /// Local snapshot key on a context-bound client. None after close or for standalone viewers.
     pub fn session_id(&self) -> Option<SessionId> {
         self.registration.as_ref().map(|r| r.id)
@@ -290,6 +301,12 @@ impl<P: ClientPlatform> Client<P> {
                 .all(|id| self.request.decoders.contains(id))
         {
             return Err(Error::Unsupported);
+        }
+        if self.coalesce_pointer
+            && let Packet::PointerMove(position) = &p
+            && self.link.tx.replace_motion(position)
+        {
+            return Ok(());
         }
         self.capacity(&p)?;
         self.transfers.send(&p)?;

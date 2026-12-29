@@ -42,7 +42,7 @@ mod wire;
 #[cfg(feature = "jpeg")]
 pub mod desktop;
 
-pub use adaptive::{Limits, Quality};
+pub use adaptive::{Limits, Quality, WindowPolicy};
 pub use auth::{Authenticator, BearerToken, Credentials, FixedPassword};
 pub use client::{Client, ClientStatus};
 pub use consent::{ConsentDecision, ConsentId, ConsentMode, ConsentPolicy, ConsentRequest};
@@ -59,6 +59,7 @@ pub use platform::{
 };
 pub use transfer::{FileDecision, FileOffer, validate_path};
 pub use transport::Connection;
+pub use video::{CaptureOutcome, StreamStats};
 
 const AGENT: &str = concat!("rainremote/", env!("CARGO_PKG_VERSION"));
 

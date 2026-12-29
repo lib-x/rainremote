@@ -1,6 +1,18 @@
 use crate::proto::{NetworkFeedback, Strategy, VideoPreference};
 use std::time::Duration;
 
+/// Selection of the per-stream ACK window within negotiated and congestion limits.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WindowPolicy {
+    /// Use the full allowed window unless congestion or a strategy reduces it.
+    #[default]
+    Ceiling,
+    /// Start with up to four frames. Estimate the frames needed for one presentation
+    /// round trip from ACKs, or from transport/heartbeat RTT before ACKs arrive.
+    Adaptive,
+}
+
 /// Hard local ceilings. Client preferences may lower but never raise these limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -84,6 +96,8 @@ impl Delay {
 }
 
 pub(crate) struct Adaptive {
+    window_policy: WindowPolicy,
+    render_time: Duration,
     ceiling: Limits,
     requested: Limits,
     strategy: Strategy,
@@ -100,8 +114,10 @@ pub(crate) struct Adaptive {
 }
 
 impl Adaptive {
-    pub fn new(ceiling: Limits) -> Self {
+    pub fn new(ceiling: Limits, window_policy: WindowPolicy) -> Self {
         Self {
+            window_policy,
+            render_time: Duration::ZERO,
             ceiling,
             requested: ceiling,
             current: ceiling,
@@ -119,7 +135,7 @@ impl Adaptive {
     }
 
     pub fn configure(&mut self, ceiling: Limits, strategy: Strategy) {
-        *self = Self::new(ceiling);
+        *self = Self::new(ceiling, self.window_policy);
         self.strategy = strategy;
         self.current = self.target();
     }
@@ -159,6 +175,26 @@ impl Adaptive {
         self.current.bitrate_bps = self.current.bitrate_bps.min(max.bitrate_bps);
     }
 
+    fn window(&self) -> u32 {
+        let cap = self.current.window;
+        if self.window_policy == WindowPolicy::Ceiling {
+            return cap;
+        }
+        // ACK turnaround already covers both directions. Never add RTT a second time
+        // or grow the window to chase transient queuing delay.
+        let Some((_, base)) = self
+            .turnaround
+            .baseline
+            .or(self.transport.baseline)
+            .or(self.heartbeat.baseline)
+        else {
+            return cap.min(4);
+        };
+        let round_trip = base.saturating_add(self.render_time);
+        let frames = (round_trip.as_nanos() * u128::from(self.current.fps)).div_ceil(1_000_000_000);
+        frames.max(2).min(u128::from(cap)) as u32
+    }
+
     pub fn quality(&self) -> Quality {
         let limits = self.current;
         let quality_bias = match self.strategy {
@@ -175,7 +211,7 @@ impl Adaptive {
         Quality {
             bitrate_bps: limits.bitrate_bps,
             fps: limits.fps,
-            window: limits.window,
+            window: self.window(),
             jpeg_quality: (quality + quality_bias) as u8,
             scale_percent: scale,
         }
@@ -225,6 +261,9 @@ impl Adaptive {
 
     pub fn ack(&mut self, now: Duration, age: Duration, render: Duration, receive: Option<u32>) {
         let slow = render > self.render_limit();
+        if !slow && !age.is_zero() {
+            self.render_time = render.min(age);
+        }
         let elapsed = age.saturating_sub(render);
         let network = (!elapsed.is_zero() && self.turnaround.elevated(now, elapsed))
             || receive.is_some_and(|us| {
@@ -251,6 +290,7 @@ impl Adaptive {
             return;
         }
         self.last_cut = Some(now);
+        let window = self.window();
         let q = &mut self.current;
         if network {
             let budget = goodput.map_or(u32::MAX, |n| n / 10 * 8);
@@ -264,7 +304,7 @@ impl Adaptive {
                 7
             };
         q.fps = (q.fps * factor / 10).max(q.fps.min(3));
-        q.window = q.window.saturating_sub(1).max(1);
+        q.window = window.saturating_sub(1).max(1);
     }
 
     fn healthy(&mut self, now: Duration) {

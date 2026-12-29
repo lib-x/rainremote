@@ -9,6 +9,40 @@ use crate::{
 };
 use std::{collections::VecDeque, time::Duration};
 
+/// Result of one [`crate::HostSession::capture_status`] call, not a delivery receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CaptureOutcome {
+    /// A new access unit is ready for transport.
+    Queued,
+    /// The backend was polled but had no new image to send.
+    NoFrame,
+    /// The stream's next capture opportunity has not arrived yet.
+    FramePaced,
+    /// The connection is paying down earlier encoded bytes across streams.
+    BitrateLimited,
+    /// Waiting for acknowledgements or explicit retirement of outstanding frames.
+    WindowFull,
+    /// The transport must drain the local outbox first.
+    Backpressured,
+}
+
+/// Local, content-free counters for one display stream in this session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StreamStats {
+    /// Actual backend polls, including those that returned no image.
+    pub polls: u64,
+    /// Access units queued since opening, including frames still in the outbox.
+    pub queued: u64,
+    /// Independently decodable frames queued (all frames for JPEG).
+    pub keyframes: u64,
+    /// Encoded payload bytes queued, excluding protocol and transport overhead.
+    pub encoded_bytes: u64,
+    /// Frames queued but not yet cumulatively acknowledged or discarded.
+    pub in_flight: u64,
+}
+
 #[derive(Default)]
 struct Stream {
     config: Option<VideoConfig>,
@@ -18,9 +52,19 @@ struct Stream {
     pending: VecDeque<(u64, Duration)>,
     keyframe: bool,
     due: Duration,
+    poll_due: Duration,
+    polls: u64,
+    keyframes: u64,
+    encoded_bytes: u64,
 }
 
 impl Stream {
+    fn request_key(&mut self) {
+        self.keyframe = true;
+        // Wake an idle source, without borrowing frame or byte credit.
+        self.poll_due = Duration::ZERO;
+    }
+
     fn retire(&mut self, seq: u64) -> Result<Option<Duration>, Error> {
         if seq == 0 || seq > self.sent {
             return Err(Error::Protocol("ACK ahead of sent video"));
@@ -47,16 +91,27 @@ pub(crate) struct Video {
 }
 
 impl Video {
+    pub fn stats(&self, stream: usize) -> StreamStats {
+        let s = &self.streams[stream];
+        StreamStats {
+            polls: s.polls,
+            queued: s.seq,
+            keyframes: s.keyframes,
+            encoded_bytes: s.encoded_bytes,
+            in_flight: s.seq - s.retired,
+        }
+    }
+
     pub fn request_key(&mut self, stream: usize, discard: u64) -> Result<(), Error> {
         let s = &mut self.streams[stream];
         if discard == 0 || s.retire(discard)?.is_some() {
-            s.keyframe = true;
+            s.request_key();
         }
         Ok(())
     }
     pub fn reset(&mut self) {
         for stream in &mut self.streams {
-            stream.keyframe = true;
+            stream.request_key();
         }
     }
     pub fn sent(&mut self, frame: SentFrame, now: Duration) {
@@ -94,15 +149,20 @@ impl Video {
         platform: &mut dyn Capture,
         link: &mut Link,
         policy: &Adaptive,
-    ) -> Result<bool, Error> {
+    ) -> Result<CaptureOutcome, Error> {
         let q = policy.quality();
         let s = &mut self.streams[stream];
-        if s.seq - s.retired >= u64::from(q.window)
-            || link.now < self.next_send
-            || link.now < s.due
-            || !link.tx.video_space()
-        {
-            return Ok(false);
+        if s.seq - s.retired >= u64::from(q.window) {
+            return Ok(CaptureOutcome::WindowFull);
+        }
+        if link.now < self.next_send {
+            return Ok(CaptureOutcome::BitrateLimited);
+        }
+        if link.now < s.due.max(s.poll_due) {
+            return Ok(CaptureOutcome::FramePaced);
+        }
+        if !link.tx.video_space() {
+            return Ok(CaptureOutcome::Backpressured);
         }
         let keyframe = s.keyframe || s.config.is_none();
         let request = CaptureRequest {
@@ -112,8 +172,11 @@ impl Video {
             quality: q,
             max_size: self.size,
         };
+        let period = Duration::from_nanos(1_000_000_000 / u64::from(q.fps));
+        s.polls = s.polls.saturating_add(1);
         let Some(frame) = platform.capture(request)? else {
-            return Ok(false);
+            s.poll_due = link.now.saturating_add(period);
+            return Ok(CaptureOutcome::NoFrame);
         };
         let reconfigure = s
             .config
@@ -149,7 +212,8 @@ impl Video {
         let config = s
             .config
             .ok_or(Error::Protocol("missing video configuration"))?;
-        let bits = frame.data.len() as u64 * 8;
+        let bytes = frame.data.len() as u64;
+        let bits = bytes * 8;
         let packet = Packet::VideoFrame(VideoFrame {
             config_id: config.config_id,
             seq,
@@ -160,9 +224,10 @@ impl Video {
         });
         link.tx.push(packet, Some(SentFrame { stream, seq }))?;
         s.seq = seq;
+        s.keyframes = s.keyframes.saturating_add(u64::from(frame.key));
+        s.encoded_bytes = s.encoded_bytes.saturating_add(bytes);
         s.keyframe = false;
         // Keep the phase across timer rounding, but never build up missed frame credit.
-        let period = Duration::from_nanos(1_000_000_000 / u64::from(q.fps));
         s.due = s
             .due
             .max(link.now.saturating_sub(period / 2))
@@ -173,6 +238,6 @@ impl Video {
             .next_send
             .max(link.now.saturating_sub(period))
             .saturating_add(cost);
-        Ok(true)
+        Ok(CaptureOutcome::Queued)
     }
 }

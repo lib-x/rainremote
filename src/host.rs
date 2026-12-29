@@ -1,14 +1,14 @@
 use crate::{
     Access, Authenticator, ConsentDecision, ConsentId, ConsentMode, ConsentPolicy, ConsentRequest,
     Credentials, DesktopContext, DesktopPhase, Direction, Endpoint, Error, HostPlatform, Limits,
-    Opening, Packet, Peer, Quality, SessionId,
+    Opening, Packet, Peer, Quality, SessionId, WindowPolicy,
     adaptive::Adaptive,
     context::Registration,
     endpoint::{self, Link, Side},
     proto::{self, Capability, Code, LoginMethod, OpenSession, SessionReady},
     transfer::Transfers,
     validation,
-    video::Video,
+    video::{CaptureOutcome, StreamStats, Video},
     wire::SentFrame,
 };
 use std::{fmt, io, sync::Arc, time::Duration};
@@ -21,6 +21,7 @@ use std::{fmt, io, sync::Arc, time::Duration};
 pub struct Host {
     context: DesktopContext,
     limits: Limits,
+    window_policy: WindowPolicy,
     consent: Option<Arc<dyn ConsentPolicy>>,
 }
 impl Default for Host {
@@ -28,6 +29,7 @@ impl Default for Host {
         Self {
             context: DesktopContext::new(),
             limits: Limits::default(),
+            window_policy: WindowPolicy::default(),
             consent: None,
         }
     }
@@ -36,6 +38,7 @@ impl fmt::Debug for Host {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Host")
             .field("limits", &self.limits)
+            .field("window_policy", &self.window_policy)
             .field("fenced", &self.fenced())
             .finish_non_exhaustive()
     }
@@ -69,6 +72,14 @@ impl Host {
             ..Self::default()
         })
     }
+    /// Choose how much of the negotiated ACK window to use. This does not raise the
+    /// hard ceiling; use [`Self::with_limits`] to allow more than four frames.
+    #[must_use]
+    pub fn with_window_policy(mut self, policy: WindowPolicy) -> Self {
+        self.window_policy = policy;
+        self
+    }
+
     /// Configure a fixed [`ConsentMode`] or a per-request policy before cloning the host.
     /// Without an explicit policy, every open (including read-only) requires confirmation.
     #[must_use]
@@ -109,7 +120,7 @@ impl Host {
             registration: None,
             next_stream: 0,
             decoders: Vec::new(),
-            policy: Adaptive::new(self.limits),
+            policy: Adaptive::new(self.limits, self.window_policy),
             video: Video::default(),
             transfers: Transfers::default(),
             last_stats: None,
@@ -264,11 +275,30 @@ impl<P: HostPlatform> HostSession<P> {
         self.finish(Code::Replaced, true)
     }
 
-    /// Try capturing one frame; `false` means unchanged, paced or awaiting ACKs.
+    /// Return per-stream counters without polling the platform or sending statistics.
+    ///
+    /// # Errors
+    /// Rejects inactive or unnegotiated streams.
+    pub fn stream_stats(&self, stream_id: u32) -> Result<StreamStats, Error> {
+        self.ready().ok_or(Error::NotReady)?;
+        let stream = validation::stream(stream_id, self.capabilities())?;
+        Ok(self.video.stats(stream))
+    }
+
+    /// Try capturing one frame. See [`Self::capture_status`] for why a frame was skipped.
     ///
     /// # Errors
     /// Rejects inactive/unknown streams. Capture or encoding failure ends the session.
     pub fn capture(&mut self, stream_id: u32) -> Result<bool, Error> {
+        Ok(self.capture_status(stream_id)? == CaptureOutcome::Queued)
+    }
+
+    /// Try to queue one frame. Empty polls respect the stream's frame rate too.
+    /// Continue driving the endpoint clock and draining the outbox for all outcomes.
+    ///
+    /// # Errors
+    /// Rejects inactive/unknown streams. Capture or encoding failure ends the session.
+    pub fn capture_status(&mut self, stream_id: u32) -> Result<CaptureOutcome, Error> {
         if self.phase.ready().is_none() {
             return Err(Error::NotReady);
         }
