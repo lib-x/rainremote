@@ -1,7 +1,7 @@
 use crate::{
     Access, Authenticator, ConsentDecision, ConsentId, ConsentMode, ConsentPolicy, ConsentRequest,
-    Credentials, DesktopContext, DesktopPhase, Direction, Endpoint, Error, HostPlatform, Limits,
-    Opening, Packet, Peer, Quality, SessionId, WindowPolicy,
+    Credentials, DesktopContext, DesktopPhase, DetailPolicy, Direction, Endpoint, Error,
+    HostPlatform, Limits, Opening, Packet, Peer, Quality, SessionId, WindowPolicy,
     adaptive::Adaptive,
     context::Registration,
     endpoint::{self, Link, Side},
@@ -22,6 +22,7 @@ pub struct Host {
     context: DesktopContext,
     limits: Limits,
     window_policy: WindowPolicy,
+    detail_policy: DetailPolicy,
     consent: Option<Arc<dyn ConsentPolicy>>,
 }
 impl Default for Host {
@@ -30,6 +31,7 @@ impl Default for Host {
             context: DesktopContext::new(),
             limits: Limits::default(),
             window_policy: WindowPolicy::default(),
+            detail_policy: DetailPolicy::default(),
             consent: None,
         }
     }
@@ -39,6 +41,7 @@ impl fmt::Debug for Host {
         f.debug_struct("Host")
             .field("limits", &self.limits)
             .field("window_policy", &self.window_policy)
+            .field("detail_policy", &self.detail_policy)
             .field("fenced", &self.fenced())
             .finish_non_exhaustive()
     }
@@ -77,6 +80,14 @@ impl Host {
     #[must_use]
     pub fn with_window_policy(mut self, policy: WindowPolicy) -> Self {
         self.window_policy = policy;
+        self
+    }
+
+    /// Choose whether to trade frame rate for readable text under congestion.
+    /// Defaults to [`DetailPolicy::Adaptive`].
+    #[must_use]
+    pub fn with_detail_policy(mut self, policy: DetailPolicy) -> Self {
+        self.detail_policy = policy;
         self
     }
 
@@ -120,7 +131,7 @@ impl Host {
             registration: None,
             next_stream: 0,
             decoders: Vec::new(),
-            policy: Adaptive::new(self.limits, self.window_policy),
+            policy: Adaptive::new(self.limits, self.window_policy, self.detail_policy),
             video: Video::default(),
             transfers: Transfers::default(),
             last_stats: None,

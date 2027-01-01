@@ -9,6 +9,7 @@
 | rustdesk-server `6e44d52`：`src/routing_auth.rs`、`src/rendezvous_server.rs`、`src/relay_server.rs`；关联 hbb_common `69cea8d`：`protos/rendezvous.proto`、`protos/message.proto` | 会合、转发与连接权限分开；控制转发预算和写超时 | 不实现该服务器、封包或账号体系。安全通道由外层选路；`Peer` 或 `Authenticator` 给权限上限，用户审批和控制槽在被控端 |
 | lightos-remote-desktop `2aa4be5`：`crates/stream-scheduler/src/{lib,qos}.rs`、`src/server/{input_channel,control,media}.rs`、`src/server/media/{frame,metrics,transport}.rs` | 呈现反馈不等于 RTT；最新原始帧；输入顺序和桌面代次 | `advance` 注入时间，`capture_next` 主动拉取，窗口独立于帧率；隐私边界直接撤权并开新会话 |
 | uu-remote-linux `ed3c39a`：`src/{video_governor,video,video_track,control_protocol}.rs`、`src/viewer/{media,desktop}.rs` | 区分远距离基线与持续拥塞，按序解码只画最新帧，依赖链失步要关键帧 | 不搬运其传输和消息号。独立延迟基线、共享字节节拍、件数和字节双限、累计呈现 ACK 与独立丢弃水位 |
+| [SnowRemote `cc96fa3b`](https://github.com/SuInk/snowremote/tree/cc96fa3b12062a3933ea4d2cfb33f0487d6a947f)：`mobilecore/core.go`、`internal/host/abr.go` | 单窗口共享、弱网阅读优先降帧 | 仅参考功能；由本地 Portal 选择单窗口并严格只读；`DetailPolicy::Preserve` 保持协商的清晰度目标而非锁定原生尺寸，不增加协议字段 |
 
 只比对场景和行为，不复用这些项目的实现或测试资产。它们没有共同的线级协议，不能以字节对照宣称互通。
 

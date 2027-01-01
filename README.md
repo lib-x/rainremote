@@ -136,11 +136,12 @@ fn click<P: HostPlatform>(s: &mut HostSession<P>, id: ConsentId, choice: Consent
 ### 调度与交互选项
 
 ```rust
-use rainremote::{CaptureOutcome, Error, Host, HostPlatform, HostSession, Limits, WindowPolicy};
+use rainremote::{CaptureOutcome, DetailPolicy, Error, Host, HostPlatform, HostSession, Limits, WindowPolicy};
 
 // 允许最多 16 帧在途，不强制填满。客户端也不能把上限设得过低。
 let host = Host::with_limits(Limits::new(8_000_000, 30, 16))?
-    .with_window_policy(WindowPolicy::Adaptive);
+    .with_window_policy(WindowPolicy::Adaptive)
+    .with_detail_policy(DetailPolicy::Preserve); // 可选：优先保持文字清晰
 
 fn poll<P: HostPlatform>(s: &mut HostSession<P>) -> Result<(), Error> {
     let outcome = s.capture_status(0)?;
@@ -153,6 +154,7 @@ fn poll<P: HostPlatform>(s: &mut HostSession<P>) -> Result<(), Error> {
 # Ok::<(), Error>(())
 ```
 
+- `DetailPolicy::Preserve` 按协商的码率上限和策略保持缩放比例与 JPEG 质量目标，网络拥塞时减少帧率（最低 1 fps）和发送预算，适用于 IDE、终端和文档。客户端改用省流策略或限制尺寸仍然生效；不保证原生分辨率或无损。默认 `Adaptive` 继续随预算缩放。
 - 只关心是否有新帧时继续用 `capture(0)`。`capture_status` 区分已排队、源无新帧、帧率节拍、码率限制、窗口已满和发送积压；二者都会尝试采集，不要为查状态再调一次。`stream_stats` 只读计数，不含画面。
 - 桌面静止较多时，在 `NativeDesktop` 上选 `.with_idle_policy(IdlePolicy::SkipUnchanged)`；JPEG 需要停下后再清晰一次时选 `IdlePolicy::RefreshJpeg`。代价是逐像素比较和额外一张 RGB 原图。见[配置说明](docs/features.md)。
 - 查看端可选 `client.with_pointer_coalescing(true)`，只保留同流、同 epoch、控制队尾尚未发送的连续绝对移动中的最后一点。需要完整轨迹（绘图、手写）时保留默认行为。
@@ -163,7 +165,7 @@ fn poll<P: HostPlatform>(s: &mut HostSession<P>) -> Result<(), Error> {
 | `jpeg` | `JpegEncoder`、`JpegViewer::new(display_rgb8)`、`RgbEncoder` trait | 同步显示后才返回成功；裸 Wasm 提供外部时钟 |
 | `x11`（含于 `desktop`）| Linux X11 根窗口、XTEST 物理键鼠、滚轮 | 只用于 X11，拒绝 Wayland；不提供 Text 注入 |
 | `native`（含于 `desktop`）| Windows / macOS 主显示器、键鼠，使用 xcap 和 enigo | 实机检查屏幕录制、辅助功能、DPI、布局、锁屏 |
-| `wayland` | Linux `NativeDesktop::portal`，XDG ScreenCast / RemoteDesktop + PipeWire | 只读只请求共享；控制要求额外键鼠授权。需要可用的系统 Portal，不能保证无人值守 |
+| `wayland` | Linux `NativeDesktop::portal`（显示器）或 `portal_window`（本机选择单窗口，仅只读），XDG ScreenCast / RemoteDesktop + PipeWire | 只读只请求共享；控制要求额外键鼠授权。需要可用的系统 Portal，不能保证无人值守 |
 | `h264` / `h265` / `vp9` / `av1` | 可单选；`video` 开启四种。`GstEncoder` 软件编码，`GstViewer` 同步解码与显示 | GStreamer ≥ 1.20 SDK 和相应插件；显式选择 `new_with_encoder` 或 `portal_with_encoder` |
 | `hwdecode` | GPU 优先 / 仅 GPU，成功显示后 `active_decoder()` 返回实际选中的插件 | 需另选视频编码及安装驱动；不是硬编或零拷贝 |
 | 移动 / Web | 核心和平台接口，可选 JPEG 查看端 | 系统投屏、输入许可、平台渲染与生命周期适配 |

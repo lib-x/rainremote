@@ -19,6 +19,13 @@ fn portal_is_lazy_and_rejects_before_os_access() {
         std::io::ErrorKind::PermissionDenied
     );
     desktop.close().unwrap();
+    let mut window = NativeDesktop::portal_window(|| true);
+    assert_eq!(
+        window.open(&peer, &req).unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert!(!window.portal_ready());
+    assert!(window.input().is_none());
     let mut desktop = NativeDesktop::portal(|| true);
     let incompatible = OpenSession {
         decoders: vec![Codec::H264.into()],
@@ -113,10 +120,16 @@ fn private_portal_roundtrip() {
     assert!(env::var_os("DISPLAY").is_none() && env::var_os("WAYLAND_DISPLAY").is_none());
 
     let host = Host::new();
-    for read_only in [true, false] {
+    for (read_only, window) in [(true, false), (false, false), (true, true)] {
         let order = [Codec::H264];
-        let desktop = NativeDesktop::portal_with_encoder(|| true, GstEncoder::new(&order).unwrap())
-            .with_idle_policy(IdlePolicy::SkipUnchanged);
+        let encoder = GstEncoder::new(&order).unwrap();
+        let live = || true;
+        let desktop = if window {
+            NativeDesktop::portal_window_with_encoder(live, encoder)
+        } else {
+            NativeDesktop::portal_with_encoder(live, encoder)
+        }
+        .with_idle_policy(IdlePolicy::SkipUnchanged);
         let mut session = host.accept(Peer::new("fixture", Access::Control).unwrap(), desktop);
         let mut shown = 0;
         let viewer = GstViewer::new(&order, DecodePolicy::Software, |rgb| {
@@ -179,5 +192,26 @@ fn private_portal_roundtrip() {
         drop(client);
         assert_eq!(shown, 2);
         assert!(!host.fenced());
+    }
+
+    // A monitor, missing type, or multiple sources must fail before opening PipeWire.
+    for _ in 0..3 {
+        let mut desktop = NativeDesktop::portal_window(|| true);
+        let peer = Peer::new("fixture", Access::Control).unwrap();
+        let req = OpenSession {
+            read_only: true,
+            decoders: vec![Codec::Jpeg.into()],
+            ..Default::default()
+        };
+        assert!(matches!(
+            desktop.open(&peer, &req).unwrap(),
+            rainremote::Opening::Pending(_)
+        ));
+        wait_for(|| desktop.portal_ready());
+        assert_eq!(
+            desktop.open(&peer, &req).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        desktop.close().unwrap();
     }
 }

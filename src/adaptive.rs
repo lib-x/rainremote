@@ -13,6 +13,19 @@ pub enum WindowPolicy {
     Adaptive,
 }
 
+/// How temporary congestion affects the capture detail targets.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DetailPolicy {
+    /// Adapt scale and JPEG quality to the current bitrate budget.
+    #[default]
+    Adaptive,
+    /// Keep the negotiated scale and JPEG quality targets and reduce FPS instead.
+    /// Explicit preferences and strategy limits still apply. Does not guarantee
+    /// native resolution or lossless video.
+    Preserve,
+}
+
 /// Hard local ceilings. Client preferences may lower but never raise these limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -97,6 +110,7 @@ impl Delay {
 
 pub(crate) struct Adaptive {
     window_policy: WindowPolicy,
+    detail_policy: DetailPolicy,
     render_time: Duration,
     ceiling: Limits,
     requested: Limits,
@@ -114,9 +128,10 @@ pub(crate) struct Adaptive {
 }
 
 impl Adaptive {
-    pub fn new(ceiling: Limits, window_policy: WindowPolicy) -> Self {
+    pub fn new(ceiling: Limits, window_policy: WindowPolicy, detail_policy: DetailPolicy) -> Self {
         Self {
             window_policy,
+            detail_policy,
             render_time: Duration::ZERO,
             ceiling,
             requested: ceiling,
@@ -135,7 +150,7 @@ impl Adaptive {
     }
 
     pub fn configure(&mut self, ceiling: Limits, strategy: Strategy) {
-        *self = Self::new(ceiling, self.window_policy);
+        *self = Self::new(ceiling, self.window_policy, self.detail_policy);
         self.strategy = strategy;
         self.current = self.target();
     }
@@ -173,6 +188,17 @@ impl Adaptive {
         self.current.window = self.current.window.min(max.window);
         self.current.fps = self.current.fps.min(max.fps);
         self.current.bitrate_bps = self.current.bitrate_bps.min(max.bitrate_bps);
+        self.limit_detail_fps();
+    }
+
+    fn limit_detail_fps(&mut self) {
+        if self.detail_policy == DetailPolicy::Preserve {
+            // Preserve the target bits per frame as far as the 1 fps floor allows.
+            let target = self.target();
+            let fps = u64::from(target.fps) * u64::from(self.current.bitrate_bps)
+                / u64::from(target.bitrate_bps);
+            self.current.fps = self.current.fps.min(fps.max(1) as u32);
+        }
     }
 
     fn window(&self) -> u32 {
@@ -202,7 +228,11 @@ impl Adaptive {
             Strategy::RefreshFirst | Strategy::DataSaver => -8,
             _ => 0,
         };
-        let (quality, scale) = match limits.bitrate_bps {
+        let detail_budget = match self.detail_policy {
+            DetailPolicy::Adaptive => limits.bitrate_bps,
+            DetailPolicy::Preserve => self.target().bitrate_bps,
+        };
+        let (quality, scale) = match detail_budget {
             ..=750_000 => (40, 40),
             750_001..=2_000_000 => (55, 60),
             2_000_001..=4_000_000 => (68, 80),
@@ -305,6 +335,7 @@ impl Adaptive {
             };
         q.fps = (q.fps * factor / 10).max(q.fps.min(3));
         q.window = window.saturating_sub(1).max(1);
+        self.limit_detail_fps();
     }
 
     fn healthy(&mut self, now: Duration) {
@@ -327,5 +358,6 @@ impl Adaptive {
             .min(ceiling.bitrate_bps);
         q.fps = (q.fps + (ceiling.fps / 10).max(2)).min(ceiling.fps);
         q.window = (q.window + (ceiling.window / 10).max(1)).min(ceiling.window);
+        self.limit_detail_fps();
     }
 }

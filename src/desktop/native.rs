@@ -69,6 +69,13 @@ impl<F: Fn() -> bool> NativeDesktop<F> {
     pub fn portal(authorized: F) -> Self {
         Self::portal_with_encoder(authorized, JpegEncoder)
     }
+    /// Share only one locally selected window via ScreenCast, with JPEG.
+    /// Requires a read-only request and an explicit window grant. Never falls
+    /// back to a monitor or requests input devices.
+    #[cfg(all(feature = "wayland", target_os = "linux"))]
+    pub fn portal_window(authorized: F) -> Self {
+        Self::portal_window_with_encoder(authorized, JpegEncoder)
+    }
 }
 impl<F: Fn() -> bool, E: RgbEncoder> NativeDesktop<F, E> {
     fn build(authorized: F, encoder: E, backend: Backend) -> Self {
@@ -100,7 +107,20 @@ impl<F: Fn() -> bool, E: RgbEncoder> NativeDesktop<F, E> {
     /// Like `portal`, with a per-session encoder and an explicit codec offer.
     #[cfg(all(feature = "wayland", target_os = "linux"))]
     pub fn portal_with_encoder(authorized: F, encoder: E) -> Self {
-        Self::build(authorized, encoder, Backend::Portal(Default::default()))
+        Self::build(
+            authorized,
+            encoder,
+            Backend::Portal(super::portal::Portal::monitor()),
+        )
+    }
+    /// Like [`Self::portal_window`], with a per-session encoder.
+    #[cfg(all(feature = "wayland", target_os = "linux"))]
+    pub fn portal_window_with_encoder(authorized: F, encoder: E) -> Self {
+        Self::build(
+            authorized,
+            encoder,
+            Backend::Portal(super::portal::Portal::window()),
+        )
     }
     /// Poll a pending portal attempt. When true, call [`crate::HostSession::resume`]
     /// once to consume its success **or failure**. Keep ticking during system UI.
