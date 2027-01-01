@@ -11,7 +11,7 @@
 //! Use [`HostSession::capture_status`] for pacing decisions and [`HostSession::stream_stats`]
 //! for per-stream counters. [`WindowPolicy::Adaptive`] is opt-in and respects [`Limits`].
 //! Discovery, encryption and OS consent remain the application’s responsibility.
-//! See [features and plugin requirements](https://github.com/lib-x/rainremote/blob/v0.3.1/docs/features.md)
+//! See [features and plugin requirements](https://github.com/lib-x/rainremote/blob/v0.3.2/docs/features.md)
 //! for optional X11, Windows, macOS, Wayland, video and hardware decoding adapters.
 //!
 //! ```

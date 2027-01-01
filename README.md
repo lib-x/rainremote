@@ -1,16 +1,16 @@
 # rainremote
 
-[Rust API](https://docs.rs/rainremote) · [crate](https://crates.io/crates/rainremote) · [RRP v1 规范](proto/rainremote/v1/rainremote.proto) · [接入契约](docs/protocol.md) · [平台、编码与硬解](https://github.com/lib-x/rainremote/blob/v0.3.1/docs/features.md) · [设计审查](docs/review.md) · [迁移说明](PORTING.md)
+[Rust API](https://docs.rs/rainremote) · [crate](https://crates.io/crates/rainremote) · [RRP v1 规范](proto/rainremote/v1/rainremote.proto) · [接入契约](docs/protocol.md) · [平台、编码与硬解](https://github.com/lib-x/rainremote/blob/v0.3.2/docs/features.md) · [设计审查](docs/review.md) · [迁移说明](PORTING.md)
 
 可嵌入 Rust 程序的远程桌面 Host / Client SDK。应用提供安全连接、身份来源、UI 和平台实现；SDK 负责握手、授权状态机、控制互斥、输入校验、分帧、背压和视频自适应。不启动监听服务、不接管运行时，不与 RustDesk 线级互通。
 
 ```sh
 # 选一组。默认不链接桌面或 GStreamer。
-cargo add rainremote@0.3.1                               # 协议、会话和认证
-cargo add rainremote@0.3.1 --features desktop            # X11 / Windows / macOS + JPEG
-cargo add rainremote@0.3.1 --features wayland,h264       # Linux Portal + H.264 / JPEG
-cargo add rainremote@0.3.1 --features h264,hwdecode      # 可硬解的查看端，无需采集后端
-cargo add rainremote@0.3.1 --features desktop,wayland,video,hwdecode # 桌面全选
+cargo add rainremote@0.3.2                               # 协议、会话和认证
+cargo add rainremote@0.3.2 --features desktop            # X11 / Windows / macOS + JPEG
+cargo add rainremote@0.3.2 --features wayland,h264       # Linux Portal + H.264 / JPEG
+cargo add rainremote@0.3.2 --features h264,hwdecode      # 可硬解的查看端，无需采集后端
+cargo add rainremote@0.3.2 --features desktop,wayland,video,hwdecode # 桌面全选
 ```
 
 在源码仓库执行 `cargo run --locked --features jpeg --example consent`。它用同一份 Host 策略，分别走一次本地确认和一次预授权直连，完成 JPEG 编解码与呈现回执。只使用进程内画布，不接触实际桌面。见 [examples/consent.rs](examples/consent.rs)。
@@ -203,3 +203,7 @@ RRP v1、MSRV、默认 feature 和 `capture()` 返回类型不变。空采集也
 ### 0.3.0 → 0.3.1
 
 现有 `RgbEncoder` 不用改代码。采集端不再需要原图时可以调用 `encode_owned` 移交像素；默认实现借用原图调用 `encode`。内置 GStreamer 视频编码器在 RGB8 行已对齐时省去一次整帧复制；Portal 复用同尺寸的最新画面缓冲。默认策略、协议和权限不变。
+
+### 0.3.1 → 0.3.2
+
+新增 Linux Wayland 单窗口只读共享和 `DetailPolicy::Preserve` 弱网阅读策略。均为显式选择，无需修改现有代码、默认 feature 或 RRP v1 协议。
