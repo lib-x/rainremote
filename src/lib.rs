@@ -44,7 +44,7 @@ mod wire;
 #[cfg(feature = "jpeg")]
 pub mod desktop;
 
-pub use adaptive::{Limits, Quality, WindowPolicy};
+pub use adaptive::{DetailPolicy, Limits, Quality, WindowPolicy};
 pub use auth::{Authenticator, BearerToken, Credentials, FixedPassword};
 pub use client::{Client, ClientStatus};
 pub use consent::{ConsentDecision, ConsentId, ConsentMode, ConsentPolicy, ConsentRequest};

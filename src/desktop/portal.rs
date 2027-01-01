@@ -26,8 +26,8 @@ use tokio::sync::{mpsc, oneshot};
 
 const INPUT_TIMEOUT: Duration = Duration::from_millis(500);
 
-#[derive(Default)]
 pub(super) struct Portal {
+    source: SourceType,
     worker: Option<Worker>,
     screen: Option<Screen>,
 }
@@ -57,7 +57,7 @@ enum Action {
     Scroll(Axis, i32),
 }
 impl Worker {
-    fn start(control: bool) -> io::Result<Self> {
+    fn start(control: bool, source: SourceType) -> io::Result<Self> {
         let (cancel, stop) = oneshot::channel();
         let (tx, result) = mpsc::channel(1);
         let (input, mut rx) = mpsc::channel(1);
@@ -72,7 +72,7 @@ impl Worker {
                         let result = tokio::select! {
                             biased;
                             _ = stop => Ok(()),
-                            result = authorize(control, &tx, &mut rx) => result,
+                            result = authorize(control, source, &tx, &mut rx) => result,
                         };
                         rx.close();
                         result
@@ -107,6 +107,19 @@ impl Worker {
     }
 }
 impl Portal {
+    pub fn monitor() -> Self {
+        Self {
+            source: SourceType::MONITOR,
+            worker: None,
+            screen: None,
+        }
+    }
+    pub fn window() -> Self {
+        Self {
+            source: SourceType::WINDOW,
+            ..Self::monitor()
+        }
+    }
     pub fn ready(&self) -> bool {
         self.screen.is_none()
             && self
@@ -124,8 +137,11 @@ impl Portal {
         })
     }
     pub fn open(&mut self, control: bool) -> io::Result<Option<Size>> {
+        if control && self.source != SourceType::MONITOR {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         let Some(worker) = &mut self.worker else {
-            self.worker = Some(Worker::start(control)?);
+            self.worker = Some(Worker::start(control, self.source)?);
             return Ok(None);
         };
         if self.screen.is_some() || worker.control != control {
@@ -217,11 +233,11 @@ fn portal_error(e: ashpd::Error) -> io::Error {
         io::Error::other(e)
     }
 }
-fn sources() -> SelectSourcesOptions {
+fn sources(source: SourceType) -> SelectSourcesOptions {
     // Persistence defaults to off. With a RemoteDesktop session, this option
     // belongs exclusively to SelectDevices, not ScreenCast.SelectSources.
     SelectSourcesOptions::default()
-        .set_sources(SourceType::MONITOR)
+        .set_sources(source)
         .set_cursor_mode(CursorMode::EMBEDDED)
         .set_multiple(false)
 }
@@ -239,6 +255,7 @@ async fn observe<T: SessionPortal>(
 }
 async fn authorize(
     control: bool,
+    source: SourceType,
     tx: &mpsc::Sender<io::Result<Screen>>,
     rx: &mut mpsc::Receiver<Command>,
 ) -> io::Result<()> {
@@ -260,7 +277,7 @@ async fn authorize(
             .await
             .map_err(portal_error)?;
         return observe(&session, async {
-            cast.select_sources(&session, sources())
+            cast.select_sources(&session, sources(source))
                 .await
                 .map_err(portal_error)?
                 .response()
@@ -271,7 +288,7 @@ async fn authorize(
                 .map_err(portal_error)?
                 .response()
                 .map_err(portal_error)?;
-            let stream = monitor(response.streams())?;
+            let stream = selected_stream(response.streams(), source)?;
             let fd = cast
                 .open_pipe_wire_remote(&session, Default::default())
                 .await
@@ -301,7 +318,7 @@ async fn authorize(
             .map_err(portal_error)?
             .response()
             .map_err(portal_error)?;
-        cast.select_sources(&session, sources())
+        cast.select_sources(&session, sources(source))
             .await
             .map_err(portal_error)?
             .response()
@@ -315,7 +332,7 @@ async fn authorize(
         if !response.devices().contains(devices) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        let stream = monitor(response.streams())?;
+        let stream = selected_stream(response.streams(), source)?;
         let (width, height) = stream
             .size()
             .filter(|(w, h)| *w > 0 && *h > 0)
@@ -361,13 +378,12 @@ async fn authorize(
     })
     .await
 }
-fn monitor(streams: &[Stream]) -> io::Result<&Stream> {
+fn selected_stream(streams: &[Stream], expected: SourceType) -> io::Result<&Stream> {
     let [stream] = streams else {
         return Err(io::ErrorKind::InvalidData.into());
     };
-    if stream
-        .source_type()
-        .is_some_and(|t| t != SourceType::MONITOR)
+    // Legacy portals may omit the type for monitors. A window must be explicit.
+    if stream.source_type().unwrap_or(SourceType::MONITOR) != expected
         || matches!(stream.pipe_wire_node_id(), 0 | u32::MAX)
     {
         return Err(io::ErrorKind::InvalidData.into());
@@ -447,7 +463,7 @@ mod tests {
         assert!(worker.send(Action::Key(30, KeyState::Pressed)).is_err());
         let mut portal = Portal {
             worker: Some(worker),
-            screen: None,
+            ..Portal::monitor()
         };
         assert!(portal.close().is_err());
         consumer.join().unwrap();
@@ -457,7 +473,7 @@ mod tests {
         let (worker, tx, _rx, stop) = channels();
         let mut portal = Portal {
             worker: Some(worker),
-            screen: None,
+            ..Portal::monitor()
         };
         assert!(!portal.ready());
         assert!(portal.open(true).unwrap().is_none());
@@ -486,7 +502,7 @@ mod tests {
         let fd = std::fs::File::open("/dev/null").unwrap().into();
         let mut portal = Portal {
             worker: Some(worker),
-            screen: None,
+            ..Portal::monitor()
         };
         assert!(
             tx.try_send(Ok(Screen {

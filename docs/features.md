@@ -66,7 +66,8 @@ fn after_tick<F: Fn() -> bool>(s: &mut Session<F>) -> Result<(), Error> {
 # }
 ```
 
-- **只看**：只使用 `ScreenCast`，共享用户选出的一个显示器，指针嵌入画面。**控制**：另要求 `RemoteDesktop` 的键盘和指针两个授权，物理键用 evdev；输入绝对坐标按合成器逻辑尺寸计算，不按编码像素或 DPI 猜测。不支持 `Text` 注入。GNOME/KDE 取决于实际安装的 Portal 后端和策略；部分 wlroots 后端只有 ScreenCast。缺少输入权限时拒绝，需新请求只看，不切 XWayland。
+- **只共享一个窗口**：被控端把 `NativeDesktop::portal(live)` 换成 `NativeDesktop::portal_window(live)`，或使用 `NativeDesktop::portal_window_with_encoder(live, encoder)`。查看端设置 `OpenSession { read_only: true, .. }`。窗口由本地用户在系统选择器中选定，远端不能按 ID 指定或切换。只请求单个 `WINDOW` 源，不裁剪桌面、不申请键鼠。控制请求在访问 Portal 前拒绝；若后端不支持窗口、返回显示器、未标来源或返回多路流，则拒绝打开，不回退。窗口内容及附属弹窗的范围由合成器决定。
+- **共享显示器（默认 Portal 入口）**：只看时使用 `ScreenCast`，共享用户选出的一个显示器，指针嵌入画面。**控制**：另要求 `RemoteDesktop` 的键盘和指针两个授权，物理键用 evdev；输入绝对坐标按合成器逻辑尺寸计算，不按编码像素或 DPI 猜测。不支持 `Text` 注入。GNOME/KDE 取决于实际安装的 Portal 后端和策略；部分 wlroots 后端只有 ScreenCast。缺少输入权限时拒绝，需新请求只看，不切 XWayland。
 - **等待**：应用审批与 OS 提示独立。继续驱动 `advance` 和双向网络，系统等待上限 120 秒，获取 PipeWire fd 后等首帧最多 10 秒。`HostPlatform::authorized` 在 `Opening` 期间也会被调用；等待系统答复本身不算撤权。超时、取消或断开时清理专用连接。`Unattended` 只免去应用审批，Portal 不保存授权令牌或绕过系统 UI。
 - **撤销**：本地锁屏或会话切换立即 `revoke()`，清除应用自己的待写数据并关流，不能只等下帧。系统 `Closed`、管线错误、EOS 或尺寸变化停止原会话。输入同时只允许一个在途，500 ms 内没确认不自动重放；`host.fenced()` 为真时禁止接管，线下核实按键状态后再恢复。
 

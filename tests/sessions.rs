@@ -585,6 +585,61 @@ fn feedback_requires_persistent_pressure_of_the_same_kind() {
 }
 
 #[test]
+fn preserve_detail_trades_fps_for_scale_without_overriding_preferences() {
+    for preserve in [false, true] {
+        let mut host = Host::new().with_consent(ConsentMode::Unattended);
+        if preserve {
+            host = host.with_detail_policy(DetailPolicy::Preserve);
+        }
+        let (mut h, mut c) = pair(&host);
+        let initial = h.quality();
+        for report_id in 1..=2 {
+            c.send(p::NetworkFeedback {
+                report_id,
+                goodput_bps: Some(1_000_000),
+                ..Default::default()
+            })
+            .unwrap();
+            pump(&mut c, &mut h);
+        }
+        let weak = h.quality();
+        assert_eq!(weak.bitrate_bps, 800_000);
+        assert!(weak.window < initial.window);
+        assert_eq!(weak.scale_percent == initial.scale_percent, preserve);
+        assert_eq!(weak.jpeg_quality == initial.jpeg_quality, preserve);
+        assert_eq!(weak.fps, if preserve { 3 } else { 21 });
+        assert!(h.capture(0).unwrap());
+        assert_eq!(h.platform().frames.last().unwrap().quality, weak);
+        pump(&mut h, &mut c);
+
+        for report_id in 3..=6 {
+            c.advance(MS * 1000).unwrap();
+            h.advance(MS * 1000).unwrap();
+            c.send(p::NetworkFeedback {
+                report_id,
+                loss_per_mille: Some(0),
+                ..Default::default()
+            })
+            .unwrap();
+            pump(&mut c, &mut h);
+        }
+        assert!(h.quality().fps > weak.fps);
+        assert!(h.quality().bitrate_bps > weak.bitrate_bps);
+        c.send(p::VideoPreference {
+            strategy: p::Strategy::DataSaver.into(),
+            max_bitrate_bps: 700_000,
+            max_fps: 2,
+            ..Default::default()
+        })
+        .unwrap();
+        pump(&mut c, &mut h);
+        let saver = h.quality();
+        assert_eq!((saver.scale_percent, saver.jpeg_quality), (40, 32));
+        assert_eq!((saver.bitrate_bps, saver.fps), (700_000, 2));
+    }
+}
+
+#[test]
 fn feedback_uses_baselines_persistence_and_monotone_ids() {
     let (mut h, mut c) = pair(
         &Host::with_limits(Limits::new(20_000_000, 240, 32))

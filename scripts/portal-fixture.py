@@ -20,6 +20,7 @@ class Portal:
         self.session = None
         self.input = []
         self.closed = 0
+        self.rejected = 0
 
     def handle(self, msg):
         if msg.message_type != MessageType.METHOD_CALL:
@@ -37,21 +38,34 @@ class Portal:
             req = f"{path}/request/{who}/{opts['handle_token'].value}"
             if method == 'CreateSession':
                 assert self.session is None
-                assert msg.interface.endswith('RemoteDesktop' if self.closed else 'ScreenCast')
+                assert msg.interface.endswith('RemoteDesktop' if self.closed == 1 else 'ScreenCast')
                 self.session = f"{path}/session/{who}/{opts['session_handle_token'].value}"
                 data['session_handle'] = Variant('s', self.session)
             elif method == 'SelectDevices':
                 assert self.closed == 1 and opts['types'].value == 3
                 assert opts['persist_mode'].value == 0
             elif method == 'SelectSources':
+                assert opts['types'].value == (2 if self.closed >= 2 else 1)
                 assert 'persist_mode' not in opts and not opts['multiple'].value
                 assert opts['cursor_mode'].value == 2  # EMBEDDED
             else:
                 assert msg.body[0] == self.session
                 props = {'size': Variant('(ii)', [320, 240]), 'source_type': Variant('u', 1),
                          'pipewire-serial': Variant('t', self.serial)}
-                data['streams'] = Variant('a(ua{sv})', [[self.node, props]])
-                if self.closed:
+                streams = [[self.node, props]]
+                if self.closed == 2:
+                    props['source_type'] = Variant('u', 2)
+                elif self.closed == 3:
+                    # Invalid grants: monitor, unknown, then multiple windows.
+                    if self.rejected == 1:
+                        del props['source_type']
+                    elif self.rejected == 2:
+                        props['source_type'] = Variant('u', 2)
+                        streams.append([self.node + 1, props])
+                    self.rejected += 1
+                    self.session = None
+                data['streams'] = Variant('a(ua{sv})', streams)
+                if self.closed == 1:
                     data['devices'] = Variant('u', 3)
             signal = Message.new_signal(req, 'org.freedesktop.portal.Request', 'Response',
                                         'ua{sv}', [0, data])
@@ -127,7 +141,7 @@ async def run(root, handles):
                 await asyncio.to_thread(subprocess.run, ['pw-link', 'sim:capture_1', inputs[0]], check=True, timeout=3)
                 linked = True
         await asyncio.sleep(.03)
-    assert test.returncode == 0 and portal.closed == 2
+    assert test.returncode == 0 and portal.closed == 3 and portal.rejected == 3
     assert portal.input == [('NotifyPointerMotionAbsolute', [portal.node, 319., 239.]),
                             ('NotifyKeyboardKeycode', [30, 1]), ('NotifyKeyboardKeycode', [30, 0])]
 
