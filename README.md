@@ -1,16 +1,16 @@
 # rainremote
 
-[Rust API](https://docs.rs/rainremote) · [crate](https://crates.io/crates/rainremote) · [RRP v1 规范](proto/rainremote/v1/rainremote.proto) · [接入契约](docs/protocol.md) · [平台与硬件编解码](https://github.com/lib-x/rainremote/blob/v0.4.0-rc.1/docs/features.md) · [设计审查](docs/review.md) · [迁移说明](PORTING.md)
+[Rust API](https://docs.rs/rainremote) · [crate](https://crates.io/crates/rainremote) · [RRP v1 规范](proto/rainremote/v1/rainremote.proto) · [接入契约](docs/protocol.md) · [平台与硬件编解码](https://github.com/lib-x/rainremote/blob/main/docs/features.md) · [设计审查](docs/review.md) · [迁移说明](PORTING.md)
 
 可嵌入 Rust 程序的远程桌面 Host / Client SDK。应用提供安全连接、身份来源、UI 和平台实现；SDK 负责握手、授权状态机、控制互斥、输入校验、分帧、背压和视频自适应。不启动监听服务、不接管运行时，不与 RustDesk 线级互通。
 
 ```sh
 # 稳定版选一组。默认不链接桌面或 GStreamer。
-cargo add rainremote@0.3.1                               # 协议、会话和认证
-cargo add rainremote@0.3.1 --features desktop            # X11 / Windows / macOS + JPEG
-cargo add rainremote@0.3.1 --features wayland,h264       # Linux Portal + H.264 / JPEG
-cargo add rainremote@0.3.1 --features h264,hwdecode      # 可硬解的查看端，无需采集后端
-cargo add rainremote@0.3.1 --features desktop,wayland,video,hwdecode # 稳定版桌面全选
+cargo add rainremote@0.3.2                               # 协议、会话和认证
+cargo add rainremote@0.3.2 --features desktop            # X11 / Windows / macOS + JPEG
+cargo add rainremote@0.3.2 --features wayland,h264       # Linux Portal + H.264 / JPEG
+cargo add rainremote@0.3.2 --features h264,hwdecode      # 可硬解的查看端，无需采集后端
+cargo add rainremote@0.3.2 --features desktop,wayland,video,hwdecode # 稳定版桌面全选
 
 # 仅试用候选版：提供端可选 H.264 硬编，仍需显式设置 EncodePolicy
 cargo add rainremote@=0.4.0-rc.1 --features desktop,h264,hwencode
@@ -213,3 +213,7 @@ RRP v1、MSRV、默认 feature 和 `capture()` 返回类型不变。空采集也
 ### 0.3.1 → 0.4.0-rc.1（预发布）
 
 只试软件编码无需迁移。`GstEncoder::new` 即使在 `--all-features` 也不会尝试 GPU。要试硬编，使用 `GstEncoder::with_policy` 并明确接受或禁止软件回退。硬编尚未通过物理 GPU 验收；先用[目标机合成帧测试](docs/features.md#插件限制和验收)确认驱动和插件兼容性。RRP v1、默认 feature、Rust 1.94 和授权要求不变。
+
+### 0.3.2（稳定分支）
+
+基于 0.3.1 增加只读单窗口共享和 `DetailPolicy::Preserve`，不含硬件编码。两项功能已同步至 main，不在此前发布的 0.4.0-rc.1 中。
